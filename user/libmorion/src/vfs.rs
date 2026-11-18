@@ -121,8 +121,6 @@ pub const VFS_STAT_TAG: u64 = 0x5354_4154; // "STAT"
 pub const VFS_TRUNCATE_TAG: u64 = 0x5452_4E43; // "TRNC"
 /// 重命名/移动 (可跨目录): payload = `TwoPathReq`, 两条路径在共享页里。
 pub const VFS_RENAME_TAG: u64 = 0x5245_4E4D; // "RENM"
-/// 修改权限位: payload = `PathReq`, 路径在共享页里。
-pub const VFS_CHMOD_TAG: u64 = 0x4348_4D44; // "CHMD"
 /// 硬链接: payload = `TwoPathReq`, 两条路径在共享页里 (`src\0dst`)。
 pub const VFS_LINK_TAG: u64 = 0x4C49_4E4B; // "LINK"
 /// 软链接 (M5c): payload = `TwoPathReq`, 共享页里是 `目标\0链接自身`。
@@ -263,8 +261,22 @@ pub const MFS_SETPRIMARY_TAG: u64 = 0x4D53_5052; // "MSPR"
 pub const MFS_FSCK_TAG: u64 = 0x4D46_5343; // "MFSC"
 /// 显式同步 (01): 幂等落盘一次 (刷新位图 + 两份超级块), 回复落盘后的代际 gen; 失败 `u64::MAX`。
 pub const MFS_SYNC_TAG: u64 = 0x4D53_594E; // "MSYN"
-/// 04b: 改属主 / 属组 (仅 MFS, `PathReq`; `aux = uid << 16 | gid`)。
-pub const MFS_CHOWN_TAG: u64 = 0x4348_4F57; // "CHOW"
+/// 身份模型: 授权 `(path, principal) += rights` (payload = `GrantReq`, 路径在共享页)。
+pub const MFS_GRANT_TAG: u64 = 0x4752_4E54; // "GRNT"
+/// 身份模型: 撤销某主体在节点上的授权 (payload = `GrantReq`; `rights` 未用)。
+pub const MFS_REVOKE_TAG: u64 = 0x5256_4B45; // "RVKE"
+/// 身份模型: 列出节点授权 (payload = `GrantReq`; 结果 `GrantRec` 写回共享页)。
+pub const MFS_GRANTS_TAG: u64 = 0x4752_5453; // "GRTS"
+/// 把 MFS8 卷就地迁移到 MFS9 (`mfs.migrate`): payload = 卷号 (u64 LE, 0 = 主卷)。
+pub const MFS_MIGRATE_TAG: u64 = 0x4D49_4752; // "MIGR"
+
+/// 把 MFS8 卷迁移到 MFS9 (身份模型)。成功返回 1, 失败 `u64::MAX`。
+///
+/// `vol = 0` 表示迁移服务的主卷 (`/mfs`)。迁移是显式操作: 只接受确实是 MFS8 的卷,
+/// 失败可重试, 不会自动改写旧卷。
+pub fn mfs_migrate(vol: u64) -> u64 {
+    sys_call_payload(MFS_DOMAIN, MFS_MIGRATE_TAG, &vol.to_le_bytes())
+}
 
 /// 把卷 `vol` 标记为 MorionFS **主卷**, 不改变卷上的数据。
 ///
@@ -616,7 +628,7 @@ pub struct TwoPathReq {
     pub buf: u64,
 }
 
-/// 「路径放在共享页里」的请求 (序列化进 IPC payload, 16 字节), `STAT` / `CHMOD` 共用。
+/// 「路径放在共享页里」的请求 (序列化进 IPC payload, 16 字节), `STAT` 使用。
 ///
 /// 单条 IPC payload 只有 95 字节可用, 且结果页地址也要随请求下发 (shell 与 app 的
 /// 结果页地址不同, 见 `RESULT_BUF` / `SHELL_RESULT_BUF`), 故路径改放调用方共享页
@@ -624,12 +636,41 @@ pub struct TwoPathReq {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PathReq {
-    /// 附加参数: `CHMOD` = 新权限位; `STAT` 未用 (填 0)。
+    /// 附加参数 (当前 `STAT` 未用, 填 0)。
     pub aux: u32,
     /// 对齐填充 (使 `buf` 8 字节对齐)。
     pub _pad: u32,
     /// 路径所在 (也是结果写入的) 共享页虚拟地址。
     pub buf: u64,
+}
+
+/// 授权 / 撤销 / 查询的请求 (序列化进 IPC payload, 24 字节)。
+///
+/// 路径仍放在共享页里 (`buf`, NUL 结尾); `GRANT` 用 `principal + rights`, `REVOKE`
+/// 只用 `principal`, `GRANTS` 两个都不用 (结果 `GrantRec` 写回同一页)。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GrantReq {
+    /// 路径所在 (也是结果写入的) 共享页虚拟地址。
+    pub buf: u64,
+    /// 目标主体 (PrincipalId, 由身份服务分配)。
+    pub principal: u64,
+    /// 要授予的权利位 (`identity::RIGHT_*` 的组合)。
+    pub rights: u32,
+    /// 保留 (当前填 0)。
+    pub flags: u32,
+}
+
+/// `GRANTS` 的结果条目 (16 字节): 某主体在节点上的授权。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GrantRec {
+    /// 被授权的主体。
+    pub principal: u64,
+    /// 权利位 (`identity::RIGHT_*` 的组合)。
+    pub rights: u32,
+    /// 保留 (当前为 0)。
+    pub flags: u32,
 }
 
 /// 目录条目里长名 (VFAT LFN / ext2 / MFS 名字) 的最大字节数。
@@ -668,13 +709,14 @@ pub struct DirEntry {
     pub size: u64,
     /// 1 = 目录, 0 = 普通文件。
     pub is_dir: u32,
-    /// 权限位 (仅 MFS 提供; 其它服务填 0755/0644)。仅展示。
+    /// `mode` 高 4 位 = 节点类型; 低 8 位 = **属主权利位** (仅 MFS)。
     pub mode: u16,
-    /// 属主域 id (仅 MFS 提供; 其它服务填 0)。
-    pub owner: u16,
-    /// 04b: 属主 uid / 属组 gid (仅 MFS 提供; 其它服务填 0)。
-    pub uid: u16,
-    pub gid: u16,
+    /// 对齐填充。
+    pub _pad2: u16,
+    /// 属主主体 (PrincipalId; 仅 MFS 提供, 其它服务填 0)。
+    pub owner: u64,
+    /// 属主权利位 (仅 MFS 提供; 其它服务填默认值)。
+    pub rights: u32,
     /// 硬链接数 (仅 MFS 提供; 其它服务填 1)。
     pub nlink: u32,
     /// 最后修改时间 (Unix 秒; 0 = 未知)。
@@ -691,10 +733,14 @@ impl DirEntry {
             long: [0; DIR_LONG_MAX],
             size,
             is_dir,
-            mode: if is_dir == 1 { 0o755 } else { 0o644 },
+            mode: if is_dir == 1 {
+                MODE_FTYPE_DIR | 0x7F
+            } else {
+                MODE_FTYPE_FILE | 0x56
+            },
+            _pad2: 0,
             owner: 0,
-            uid: 0,
-            gid: 0,
+            rights: 0,
             nlink: 1,
             mtime: 0,
         }
@@ -715,10 +761,14 @@ impl DirEntry {
             long,
             size,
             is_dir,
-            mode: if is_dir == 1 { 0o755 } else { 0o644 },
+            mode: if is_dir == 1 {
+                MODE_FTYPE_DIR | 0x7F
+            } else {
+                MODE_FTYPE_FILE | 0x56
+            },
+            _pad2: 0,
             owner: 0,
-            uid: 0,
-            gid: 0,
+            rights: 0,
             nlink: 1,
             mtime: 0,
         }
@@ -732,9 +782,9 @@ impl DirEntry {
 /// 其它文件服务没有对应概念, 一律填默认值 (`mode` 按目录/文件给 0755/0644, 时间为 0)。
 /// 时间单位是 Unix 秒 (UTC), 0 表示"未知"。
 ///
-/// **跨文件系统的权限语义**: 只有 MFS 的 `mode`/`uid`/`gid` 是**真权限** (落盘并参与
-/// 访问判定); FAT32 / exFAT / ext2 上的 `mode` 只是给 `ls -l` 的显示缺省值, 不强制,
-/// 其 `chmod`/`chown` 会显式返回 [`VFS_ENOTSUP`]。不要用非 MFS 的 `mode` 做安全决策。
+/// **跨文件系统的权限语义**: 只有 MFS 的 `owner` / `rights` 是**真授权** (落盘并参与
+/// 访问判定); FAT32 / exFAT / ext2 上的 `mode` 只是给 `ls -l` 的显示缺省值, 不强制。
+/// 不要用非 MFS 的 `mode` 做安全决策。
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Stat {
@@ -742,13 +792,14 @@ pub struct Stat {
     pub size: u64,
     /// 1 = 目录, 0 = 普通文件。
     pub is_dir: u32,
-    /// 权限位 (低 12 位: setuid/setgid/sticky + rwxrwxrwx)。仅存储/显示, **不强制**。
+    /// 高 4 位 = 节点类型; 低 8 位 = 属主权利位。
     pub mode: u16,
-    /// 属主域 id (创建者)。仅展示。
-    pub owner: u16,
-    /// 04b: 属主 uid / 属组 gid (仅 MFS 提供; 其它服务填 0)。
-    pub uid: u16,
-    pub gid: u16,
+    /// 对齐填充。
+    pub _pad: u16,
+    /// 属主主体 (PrincipalId; 仅 MFS 提供, 其它服务填 0)。
+    pub owner: u64,
+    /// 属主权利位 (仅 MFS 提供; 其它服务填默认值)。
+    pub rights: u32,
     /// 硬链接数。
     pub nlink: u32,
     /// 最后修改时间 (内容变更)。
@@ -760,15 +811,20 @@ pub struct Stat {
 }
 
 impl Stat {
-    /// 元数据缺省值: 按类型给常规权限, 其余置 0 ("未知")。
+    /// 元数据缺省值: 按类型给常规权利位, 其余置 0 ("未知")。
     pub const fn plain(size: u64, is_dir: u32) -> Self {
+        let rights = if is_dir == 1 { 0x7F } else { 0x56 };
         Self {
             size,
             is_dir,
-            mode: if is_dir == 1 { 0o755 } else { 0o644 },
+            mode: if is_dir == 1 {
+                MODE_FTYPE_DIR | 0x7F
+            } else {
+                MODE_FTYPE_FILE | 0x56
+            },
+            _pad: 0,
             owner: 0,
-            uid: 0,
-            gid: 0,
+            rights,
             nlink: 1,
             mtime: 0,
             ctime: 0,
@@ -1095,68 +1151,55 @@ pub fn lstat_into(path: &str, buf: u64) -> u64 {
     }
 }
 
-/// 修改权限位为 `mode` (低 12 位), 成功返回 1, 失败 `u64::MAX`。
+/// 身份模型: 把 `rights` 授予主体 `principal`。成功返回 1, 失败 `u64::MAX`。
 ///
-/// **权限语义按文件系统区分**:
-/// - MFS: 真权限 —— 权限位随 inode 落盘并参与每次访问判定 (`uid 0` 直通 rwx 位);
-/// - FAT32 / exFAT / ext2: 盘上没有权限位与属主, 服务显式返回 `ENOTSUP`
-///   (对外仍是 `u64::MAX`, 原始码见 [`mfs_last_errno`] == [`VFS_ENOTSUP`]),
-///   **不会假装成功**。这些 FS 上 `stat` 看到的 `mode` 只是显示用的缺省值。
-pub fn chmod(path: &str, mode: u32) -> u64 {
-    chmod_into(path, mode, RESULT_BUF)
+/// 只有 MorionFS 有授权表; 其它文件系统直接返回 `u64::MAX` (不会假装成功)。
+pub fn grant(path: &str, principal: u64, rights: u32) -> u64 {
+    grant_into(path, principal, rights, RESULT_BUF)
 }
 
-/// 同 `chmod`, 但把路径写进 `buf` 指定的共享页 (须已共享给目标文件服务域)。
-pub fn chmod_into(path: &str, mode: u32, buf: u64) -> u64 {
+/// 同 [`grant`], 但把路径写进 `buf` 指定的共享页 (须已共享给 MFS 服务域)。
+pub fn grant_into(path: &str, principal: u64, rights: u32, buf: u64) -> u64 {
+    grant_call(MFS_GRANT_TAG, path, principal, rights, buf)
+}
+
+/// 身份模型: 撤销主体 `principal` 在 `path` 上的授权。成功返回 1, 失败 `u64::MAX`。
+pub fn revoke(path: &str, principal: u64) -> u64 {
+    revoke_into(path, principal, RESULT_BUF)
+}
+
+/// 同 [`revoke`], 但把路径写进 `buf` 指定的共享页。
+pub fn revoke_into(path: &str, principal: u64, buf: u64) -> u64 {
+    grant_call(MFS_REVOKE_TAG, path, principal, 0, buf)
+}
+
+/// 身份模型: 列出 `path` 上的授权条目, 结果 (`GrantRec` 数组) 写进 `buf`。
+///
+/// 返回字节数 (`n × size_of::<GrantRec>()`), 失败 `u64::MAX`。
+pub fn grants_into(path: &str, buf: u64) -> u64 {
+    grant_call(MFS_GRANTS_TAG, path, 0, 0, buf)
+}
+
+fn grant_call(tag: u64, path: &str, principal: u64, rights: u32, buf: u64) -> u64 {
     let mut canon = [0u8; PAYLOAD_LEN];
     match route(path, &mut canon) {
-        Some((domain, vol_enc, plen, n)) => {
-            let req = PathReq {
-                aux: mode,
-                _pad: 0,
+        Some((domain, vol_enc, plen, n)) if domain == MFS_DOMAIN => {
+            let req = GrantReq {
                 buf,
+                principal,
+                rights,
+                flags: 0,
             };
             write_cstr(route_sub(&canon[..n], plen), buf);
             let payload = unsafe {
                 core::slice::from_raw_parts(
-                    &req as *const PathReq as *const u8,
-                    core::mem::size_of::<PathReq>(),
+                    &req as *const GrantReq as *const u8,
+                    core::mem::size_of::<GrantReq>(),
                 )
             };
-            sys_call_payload(domain, with_vol(VFS_CHMOD_TAG, vol_enc), payload)
+            sys_call_payload(domain, with_vol(tag, vol_enc), payload)
         }
-        None => u64::MAX,
-    }
-}
-
-/// 改属主 / 属组 (04b, 仅 MFS; 只有 `uid 0` 能成功)。成功返回 1, 失败 `u64::MAX`。
-///
-/// 非 MFS 文件系统不记录属主, 服务显式返回 `ENOTSUP` (见 [`VFS_ENOTSUP`]);
-/// 跨 FS 时不存在"部分生效"的语义 —— 要么 MFS 真正改了 uid/gid, 要么明确拒绝。
-pub fn chown(path: &str, uid: u16, gid: u16) -> u64 {
-    chown_into(path, uid, gid, RESULT_BUF)
-}
-
-/// 同 `chown`, 但把路径写进 `buf` 指定的共享页 (须已共享给目标文件服务域)。
-pub fn chown_into(path: &str, uid: u16, gid: u16, buf: u64) -> u64 {
-    let mut canon = [0u8; PAYLOAD_LEN];
-    match route(path, &mut canon) {
-        Some((domain, vol_enc, plen, n)) => {
-            let req = PathReq {
-                aux: ((uid as u32) << 16) | gid as u32,
-                _pad: 0,
-                buf,
-            };
-            write_cstr(route_sub(&canon[..n], plen), buf);
-            let payload = unsafe {
-                core::slice::from_raw_parts(
-                    &req as *const PathReq as *const u8,
-                    core::mem::size_of::<PathReq>(),
-                )
-            };
-            sys_call_payload(domain, with_vol(MFS_CHOWN_TAG, vol_enc), payload)
-        }
-        None => u64::MAX,
+        _ => u64::MAX,
     }
 }
 

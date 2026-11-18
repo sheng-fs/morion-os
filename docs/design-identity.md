@@ -1,7 +1,8 @@
 # 身份与授权模型：Principal + Grant
 
-> 状态：设计定稿（P0）。取代 [design-permissions.md](design-permissions.md) 中 uid/gid 方案的长期地位；
-> 04b 的 uid/gid 实现只作为**过渡实现**保留，随 MFS9 迁移移除。
+> 状态：**已实现（P0–P4）**。MFS9 已替换 04b 的 uid/gid 过渡实现；原生 shell 不再提供
+> `chmod` / `chown`。本文是身份与授权的权威设计；[design-permissions.md](design-permissions.md)
+> 保留为 04b 的历史设计记录。
 >
 > 目标：放弃传统 UID/GID，把「身份」与「授权」都纳入能力模型；不引入 setuid、隐式 root、组解析。
 
@@ -65,13 +66,21 @@ SYS_PRINCIPAL_OF(72)     rdi = 目标域, rsi = 用户缓冲(4 × u64)
     文件服务用它按 IPC 的 msg.from 取得发起者，而不是相信请求里的字段。
 ```
 
-- 新增无参能力 `Capability::Identity`（`CAP_KIND_IDENTITY = 8`），仅授予 `init` 与 `auth`。
+- 新增无参能力 `Capability::Identity`（`CAP_KIND_IDENTITY = 8`）：
+  - `init`：绑定信任根（引导期给各域绑主体）；
+  - `mfs_srv`：**只读**查询发起者主体（`SYS_PRINCIPAL_OF`），不绑定任何域；
+  - `shell`：**过渡**的登录代理（`su`/`login` 时重绑本域主体）；`auth` 服务落地后收回。
+  - 除上述三者外不授予任何域；能力审计（`cap-audit`）把这三条列为正向要求。
 - `Domain` 增加 `principals: [u64; 4]`：
   - `create()` 置零；
   - `reset()`（原地重启）**保留**，服务重启后身份不变；
   - `destroy()` 随域一起清除。
-- **退役 `SYS_CRED(67)`**：号段保留不再分配；用户态改用 70–72。
-- 引导期：`init` 自绑 `system:init`，按服务名绑 `service:<name>`；不再有「引导域一律 root」。
+- 未绑定主体的运行期域在 MFS 侧回退为 `guest`（`identity::GUEST`），只能靠显式 grant
+  访问；它不会被误当成某个登录用户或 root。
+- **退役 `SYS_CRED(67)`**：号段保留但不再使用；用户态改用 70–72（shell 的 `su`/`login`
+  已改用 `SYS_PRINCIPAL_BIND`）。
+- 引导期：`init` 自绑 `system:init`，按服务名绑 `service:<name>`；`app` / `shell`
+  暂绑 `user:1000` + `role:all`，登录后由 shell 重绑。不再有「引导域一律 root」。
 
 ## 5. MFS9 磁盘布局
 
@@ -88,9 +97,12 @@ MFS8 → MFS9 的修订号 +1；MFS8 卷**拒绝挂载**并提示迁移。
 **卷级 GRANT_TABLE**
 
 - 条目定长 24 B：`{ ino: u64, principal: u64, rights: u32, flags: u32 }`。
-- 按 `ino` 升序存放，COW 提交，随快照一起回滚。
-- 内存侧按卷缓存为有序数组，`grant`/`revoke` 后失效重建。
-- 溢出：单节点授权条数不设硬上限，仅受卷空间限制；查找为二分。
+- 按 `(ino, principal)` 升序存放，COW 提交，随快照一起回滚。
+- 盘上是块链 `MFGT`：每块 payload = `count u32 | next u32 | entries[170]`；超级块
+  `+40 grant_root` / `+44 grant_count`，快照记录 `+20 grant_root`。
+- 内存侧是定长有序数组（上限 2048 条），二分查找；`grant`/`revoke` 后整表 COW 重建。
+- 溢出（>2048 条）返回 `ENOSPC`，不做静默丢弃。
+- GC 把「当前表 + 每张快照的表」都视为可达根（授权链不在目录树里，漏标会被回收）。
 
 **访问判定（顺序即性能路径）**
 
@@ -126,20 +138,26 @@ MFS8 → MFS9 的修订号 +1；MFS8 卷**拒绝挂载**并提示迁移。
 
 ## 8. 迁移
 
-1. MFS9 挂载时校验修订号；MFS8 卷返回明确错误，不写盘。
-2. `mfs.migrate <vol>`：
+1. MFS9 挂载时校验修订号；MFS8 卷返回明确错误，不写盘。mfs_srv 挂载失败后进入
+   **只服务 `mfs.migrate` 的降级循环**（其它请求一律失败），迁移成功后继续正常启动。
+2. `mfs.migrate <vol>`（省略卷号 = 主卷）：
    - `uid 0` → `system:root`（授 `ADMIN`）；
    - `uid N` → `user:N`；
-   - `gid N` → `role:gid-N`（仅当该组有成员时创建）。
-   - 原 `mode` 的 `rwx` 映射为属主权利位；other 位映射为 `role:all` 的 grant。
-3. 迁移是显式操作，失败可重试；不自动改写旧卷。
+   - 老 `mode` 的 owner 位 → 属主权利位（`r/w/x` + `DELETE` + `ADMIN`，目录再加 `CREATE`）；
+   - group 位 → `role:<gid>` 的 grant，other 位 → `role:all` 的 grant；
+   - 根目录额外补 `role:all` 全部权利与 `guest` 的 `TRAVERSE|READ`（与新建卷一致）。
+3. 迁移是显式操作，失败可重试；不自动改写旧卷。迁移成功后超级块 magic/version
+   变为 `MFS9`/9，普通挂载即可读。
 
-## 9. 测试计划
+## 9. 测试计划（已落地）
 
 - 内核：`PrincipalSet` 默认零、`reset` 保留、`destroy` 清除、`BIND/OF` 门禁。
-- MFS：属主快路径、角色并集、`ADMIN` 覆盖、`revoke` 后路径操作被拒、`revoke --now` 使 fd 失效、GRANT_TABLE 溢出与快照回滚。
-- 迁移：MFS8 拒挂 + `mfs.migrate` 后权限语义正确。
-- 回归：FS-34..37 改写为 principal 语义；`cap-audit` 覆盖 `Identity` 能力；QEMU `REGRESS_EXIT=0`。
+- MFS：属主快路径、角色并集、`ADMIN` 覆盖、`revoke` 后路径操作被拒、
+  grant 表经 GC / 快照后仍保持；FS-13 已改为 grant/revoke 断言。
+- 迁移：MFS8 拒挂 + `mfs.migrate` 的降级服务循环（显式操作，不自动改写）。
+- 回归：FS-34（无 grant → `EPERM`）、FS-35（授权可读、非属主 grant → `EPERM`、
+  自建文件属主 = `guest`）、FS-36（非属主 revoke → `EPERM`）、FS-37（`ENOENT`）；
+  `cap-audit` 覆盖 `Identity` 能力；QEMU `REGRESS_EXIT=0`。
 
 ## 10. 演进
 

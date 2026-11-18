@@ -2177,10 +2177,7 @@ pub fn run() {
                 };
                 sys_reply(n);
             }
-            // FAT32 没有权限位 / 属主字段: 明确回「不支持」, 不假装成功。
-            vfs::VFS_CHMOD_TAG | vfs::MFS_CHOWN_TAG => {
-                sys_reply(vfs::err_reply(vfs::VFS_ENOTSUP));
-            }
+            // FAT32 没有权限位 / 属主字段: 授权类请求落到 `_` 一律回通用失败。
             _ => {
                 sys_reply(u64::MAX);
             }

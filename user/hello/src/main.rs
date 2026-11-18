@@ -13,6 +13,7 @@
 #![no_std]
 #![no_main]
 
+use morion::identity;
 use morion::syscall::{
     domain_id, print, print_hex, print_u64, println, sys_alloc_page, sys_share_page,
 };
@@ -22,17 +23,15 @@ use morion::vfs;
 const MFS_DOMAIN: u64 = 11;
 /// MFS 错误码 (低 16 位; 与 `mfs_srv` 的 `MFS_E*` 一致)。
 const EPERM: u64 = 1;
-const EACCES: u64 = 2;
 const ENOENT: u64 = 3;
 
-/// 夹具路径 (全部由 app 自测以 root 身份预置)。
+/// 夹具路径 (全部由 app 自测以 user:1000 身份预置)。
 const CASE34: &str = "/mfs/pub/case34.txt";
 const CASE35: &str = "/mfs/pub/case35.txt";
+const CASE36: &str = "/mfs/pub/case36.txt";
 const OWN: &str = "/mfs/pub/own.txt";
 const GATE: &str = "/mfs/pub/perm.go";
 const RESULT: &str = "/mfs/pub/perm.result";
-const STICKY_ROOT: &str = "/mfs/sticky/rootfile.txt";
-const STICKY_OWN: &str = "/mfs/sticky/ownfile.txt";
 const MISSING: &str = "/mfs/pub/no-such-file-xyz";
 
 /// 自测用的共享缓冲页地址 —— **必须区别于 app / shell / mfs_srv 自己已映射的地址**:
@@ -57,7 +56,8 @@ pub extern "C" fn morion_main(_domain_id: u64) {
     perm_selftest();
 }
 
-/// FS-34..37 (04b): 以**低权身份**(运行期新建域 => uid 1000)跑权限端到端用例。
+/// FS-34..37: 以**未绑定主体的运行期域**(mfs_srv 回退为 `guest`)跑 Principal + Grant
+/// 端到端用例。
 ///
 /// 只在夹具开关 `/mfs/pub/perm.go` 存在时执行(由 app 自测在调用前创建), 否则静默跳过 ——
 /// FS-27/28 复用的 hello 实例不会误跑。结果写成 4 个 `'0'`/`'1'` 字节到 `/mfs/pub/perm.result`,
@@ -76,9 +76,9 @@ fn perm_selftest() {
         return;
     }
 
-    let c34 = check_open_denied(CASE34, EACCES);
-    let c35 = check_owner_and_perm();
-    let c36 = check_sticky();
+    let c34 = check_open_denied(CASE34, EPERM);
+    let c35 = check_grant_denied_and_owner();
+    let c36 = check_revoke_denied();
     let c37 = check_enoent();
     let bits = [
         if c34 { b'1' } else { b'0' },
@@ -105,21 +105,34 @@ fn setup_buffers() -> bool {
     sys_share_page(BUF_RESULT, MFS_DOMAIN) == 1 && sys_share_page(BUF_WRITE, MFS_DOMAIN) == 1
 }
 
-/// FS-34: 打开 root 拥有、`mode 0000` 的文件必须被拒, 且 errno = `EACCES`。
+/// FS-34: 打开无任何 grant 的文件必须被拒, 且 errno = `EPERM` (主体在该节点上没有授权)。
 fn check_open_denied(path: &str, want_err: u64) -> bool {
     let fd = vfs::open(path);
     if fd != u64::MAX {
+        print("perm: open ");
+        print(path);
+        println(" unexpectedly succeeded");
         vfs::close(fd);
         return false;
     }
-    vfs::mfs_last_errno() == want_err
+    let err = vfs::mfs_last_errno();
+    if err != want_err {
+        print("perm: open ");
+        print(path);
+        print(" errno=");
+        print_u64(err);
+        println("");
+    }
+    err == want_err
 }
 
-/// FS-35: root 的 `0666` 文件可读; 非属主 `chmod` -> `EPERM`; 自建文件属主 = `1000`;
-/// 非 root `chown` -> `EPERM`。
-fn check_owner_and_perm() -> bool {
+/// FS-35: 被授予 READ 的文件可读; 非属主 `grant` -> `EPERM`; 自建文件属主 = `guest`。
+fn check_grant_denied_and_owner() -> bool {
     let fd = vfs::open(CASE35);
     if fd == u64::MAX {
+        print("perm: open case35 errno=");
+        print_u64(vfs::mfs_last_errno());
+        println("");
         return false;
     }
     let n = vfs::read_into(fd, 0, 8, BUF_RESULT);
@@ -128,52 +141,78 @@ fn check_owner_and_perm() -> bool {
         // app 写进去的是 "hello" (5 字节)。
         return false;
     }
-    // 非属主 chmod -> EPERM
-    if vfs::chmod_into(CASE35, 0o600, BUF_RESULT) != u64::MAX {
+    // 非属主 (没有 ADMIN) 授权 -> EPERM
+    if vfs::grant_into(CASE35, identity::GUEST, identity::RIGHT_READ, BUF_RESULT) != u64::MAX {
+        println("perm: grant case35 unexpectedly succeeded");
         return false;
     }
     if vfs::mfs_last_errno() != EPERM {
+        print("perm: grant case35 errno=");
+        print_u64(vfs::mfs_last_errno());
+        println("");
         return false;
     }
-    // 自建文件 -> 属主 uid/gid = 1000:1000
+    // 自建文件 -> 属主 = guest, 默认文件权利 = READ|WRITE|DELETE|ADMIN (0x56)
     let fd = vfs::creat(OWN);
     if fd == u64::MAX {
+        print("perm: creat own errno=");
+        print_u64(vfs::mfs_last_errno());
+        println("");
         return false;
     }
     let _ = vfs::write_into(fd, 0, b"hi", BUF_WRITE);
     vfs::close(fd);
     let got = vfs::stat_into(OWN, BUF_RESULT);
     if got != core::mem::size_of::<vfs::Stat>() as u64 {
+        print("perm: stat own ret=");
+        print_u64(got);
+        print(" errno=");
+        print_u64(vfs::mfs_last_errno());
+        println("");
         return false;
     }
     let st = unsafe { core::ptr::read_unaligned(BUF_RESULT as *const vfs::Stat) };
-    if st.uid != 1000 || st.gid != 1000 {
-        return false;
+    if st.owner != identity::GUEST || st.rights != 0x56 {
+        print("perm: own owner/rights=");
+        print_principal_short(st.owner);
+        print("/");
+        print_u64(st.rights as u64);
+        println("");
     }
-    // 非 root chown -> EPERM
-    if vfs::chown_into(OWN, 5, 5, BUF_RESULT) != u64::MAX {
-        return false;
-    }
-    vfs::mfs_last_errno() == EPERM
+    st.owner == identity::GUEST && st.rights == 0x56
 }
 
-/// FS-36: sticky 目录里删他人文件 -> `EACCES`; 删自己的文件 -> 成功。
-fn check_sticky() -> bool {
-    if vfs::unlink(STICKY_ROOT) != u64::MAX {
-        return false;
-    }
-    if vfs::mfs_last_errno() != EACCES {
-        return false;
-    }
-    let fd = vfs::creat(STICKY_OWN);
+/// 调试输出用: 主体类别 + 序号 (不依赖 shell 的格式化)。
+fn print_principal_short(p: u64) {
+    print_u64(p >> 56);
+    print(":");
+    print_u64(p & ((1 << 56) - 1));
+}
+
+/// FS-36: 被授予 READ 的文件可读; 非属主 `revoke` -> `EPERM` (撤销也是显式授权操作)。
+fn check_revoke_denied() -> bool {
+    let fd = vfs::open(CASE36);
     if fd == u64::MAX {
+        print("perm: open case36 errno=");
+        print_u64(vfs::mfs_last_errno());
+        println("");
         return false;
     }
     vfs::close(fd);
-    vfs::unlink(STICKY_OWN) == 1
+    if vfs::revoke_into(CASE36, identity::GUEST, BUF_RESULT) != u64::MAX {
+        println("perm: revoke case36 unexpectedly succeeded");
+        return false;
+    }
+    if vfs::mfs_last_errno() != EPERM {
+        print("perm: revoke case36 errno=");
+        print_u64(vfs::mfs_last_errno());
+        println("");
+        return false;
+    }
+    true
 }
 
-/// FS-37: 不存在的路径回 `ENOENT` (而非 `EACCES`) —— 错误码可区分。
+/// FS-37: 不存在的路径回 `ENOENT` (而非 `EPERM`) —— 错误码可区分。
 fn check_enoent() -> bool {
     let fd = vfs::open(MISSING);
     if fd != u64::MAX {

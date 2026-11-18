@@ -1,9 +1,9 @@
 # MFS 权限与多用户——设计与接口草案（04）
 
-> ⚠️ **已被 [design-identity.md](design-identity.md) 取代（长期方向）**：本文描述的 uid/gid + rwx
+> ⚠️ **已被 [design-identity.md](design-identity.md) 取代**：本文描述的 uid/gid + rwx
 > 是 04b 的**过渡实现**，只用于保留历史设计与迁移参考。新的权威模型是 Principal + Grant，
-> 文件不再记录 uid/gid，`chmod`/`chown` 也不再是原生命令。MFS9 迁移完成后本文的权限判定
-> 章节即失效。
+> 文件不再记录 uid/gid，`chmod`/`chown` 也不再是原生命令。**MFS9 迁移已完成**：本文的
+> 权限判定章节仅作历史记录，当前实现见 design-identity.md 与 `mfs_srv.rs`。
 
 > 本文件是**设计稿**，不含实现代码。对应的任务书见 [plan-fs-streams.md](plan-fs-streams.md) §3「04」，
 > 并行协作约定见 [dev-workflow.md](dev-workflow.md)。

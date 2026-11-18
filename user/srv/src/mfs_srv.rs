@@ -1,4 +1,5 @@
 use crate::common::*;
+use morion::identity;
 use morion::syscall::*;
 use morion::vfs;
 
@@ -60,18 +61,24 @@ const MFS_SB_COPIES: u32 = 2;
 /// 超级块内快照表容量。
 const MFS_MAX_SNAP: usize = 8;
 
-/// 超级块 magic: "MFS8"（文件 size 改 u64 + 三级间接块 → 单文件上限与卷容量同量级）。
+/// 超级块 magic: "MFS9"（身份模型：owner principal + 卷级 GRANT_TABLE）。
 ///
 /// magic 携带布局修订: `MFS1` = 纯 COW, `MFS2` = +空闲位图, `MFS3` = +文件间接块,
 /// `MFS4` = +变长目录项/多块目录, `MFS5` = +节点元数据（目录块头部 8 → 48）,
 /// `MFS6` = +inode 表（目录项改存 inode 号，块号经表映射）,
 /// `MFS7` = +位图外置（位图改为独立数据块 + 头块，超级块 payload 不再内联位图）,
-/// `MFS8` = +文件 size u64 +三级间接块（缩直接区 4 字节腾出 ind3 槽位，元数据偏移不变）。
-/// 旧修订缺少新布局所需的字段/语义, 挂载时一律视为无效 -> 自动重新格式化
-/// (卷层仍同时认各修订, 见 `vol_detect_kind`)。
-const MFS_MAGIC_SUPER: u32 = 0x4D46_5338; // "MFS8"
+/// `MFS8` = +文件 size u64 +三级间接块（缩直接区 4 字节腾出 ind3 槽位，元数据偏移不变）,
+/// `MFS9` = **身份模型**：`+0` 低 8 位改存属主权利位，`+32` 起 8 字节改存
+/// `owner_principal: u64`（不再有 uid/gid），并新增卷级 GRANT_TABLE。
+/// 旧修订一律**拒绝挂载**（不自动重格）；MFS8 可经 `mfs.migrate` 显式迁移。
+const MFS_MAGIC_SUPER: u32 = 0x4D46_5339; // "MFS9"
+/// 前一修订 (只用于 `mfs.migrate` 的读取路径; 正常挂载一律拒绝)。
+const MFS_MAGIC_SUPER_V8: u32 = 0x4D46_5338; // "MFS8"
+const MFS_VERSION_V8: u32 = 8;
 /// 超级块内的格式版本 (magic 之外的二次校验)。
-const MFS_VERSION: u32 = 8;
+const MFS_VERSION: u32 = 9;
+/// `mfs.migrate` 期间允许按 MFS8 读取 (仅迁移函数会置位, 结束立刻清掉)。
+static mut MFS_MIGRATE_MODE: bool = false;
 /// 卷首 magic 三态判定的结果 (01 保护数据)。
 ///
 /// 与「magic 承载布局修订」的注释配套: 只有**空白卷**才允许自动格式化; 属 MFS 系但
@@ -102,34 +109,57 @@ const MFS_MAGIC_IND3: u32 = 0x4D46_4933; // "MFI3"
 // 节点元数据: 文件与目录布局相同, 只是所在偏移不同 (目录紧跟 ext 之后, 文件在 inode
 // 尾部保留区)。三种时间都是 Unix 秒 (由 CMOS RTC 提供)。
 //
-//   +0 mode(u16) / +2 owner(u16) / +4 nlink(u32)
-//   +8 mtime(u64) / +16 ctime(u64) / +24 atime(u64) / +32 reserved(u64)
+//   +0 rights(u16) / +2 reserved(u16) / +4 nlink(u32)
+//   +8 mtime(u64) / +16 ctime(u64) / +24 atime(u64) / +32 owner_principal(u64)
 //
-// `owner` 记创建者域 id (没有多用户概念, 故不做 uid/gid); `mode` 只存储与显示,
-// **不做强制检查** (见 docs/roadmap-fs.md M5)。`atime` 不随读更新 —— 否则每次读都要
-// COW 整个 inode 并上溯到根, 读路径会退化成写路径。
+// MFS9 起 `+0` 的低 8 位是**属主权利位** (见 `MFS_R_*`), 高 4 位仍是节点类型;
+// `+32` 是节点的属主主体 (PrincipalId, 由身份服务分配, 内核只当不透明值搬运)。
+// 不再有 uid/gid。`atime` 不随读更新 —— 否则每次读都要 COW 整个 inode 并上溯到根,
+// 读路径会退化成写路径。
 const MFS_META_LEN: usize = 40;
-const MFS_META_MODE: usize = 0;
-const MFS_META_OWNER: usize = 2;
+const MFS_META_RIGHTS: usize = 0;
 const MFS_META_NLINK: usize = 4;
 const MFS_META_MTIME: usize = 8;
 const MFS_META_CTIME: usize = 16;
 const MFS_META_ATIME: usize = 24;
-/// 04b: 元数据 `+32` 起 8 字节保留区启用为 **uid / gid**（各 u16）。**不升 magic、
-/// 不改元数据尺寸** —— 老 MFS8 盘该处为 0，读出来即 `uid=0/gid=0`（旧文件全归 root）。
-const MFS_META_UID: usize = 32;
-const MFS_META_GID: usize = 34;
+/// 属主主体 (u64)。MFS8 盘该处是 uid/gid 两个 u16 —— 迁移时按键值重写。
+const MFS_META_PRINCIPAL: usize = 32;
 
-/// 新建目录的默认权限 (rwxr-xr-x)。
-const MFS_MODE_DIR: u16 = 0o755;
-/// 新建文件的默认权限 (rw-r--r--)。
-const MFS_MODE_FILE: u16 = 0o644;
-/// 新建软链接的默认权限 (rwxrwxrwx; 与 Unix 一致, 链接自身的权限位无意义)。
-const MFS_MODE_LINK: u16 = 0o777;
-/// 权限位掩码 (只保留低 12 位: setuid/setgid/sticky + rwxrwxrwx)。
-const MFS_MODE_MASK: u16 = 0o7777;
+/// 权利位 (与 `morion::identity::RIGHT_*` 一致)。
+const MFS_R_TRAVERSE: u32 = 1 << 0;
+const MFS_R_READ: u32 = 1 << 1;
+const MFS_R_WRITE: u32 = 1 << 2;
+const MFS_R_CREATE: u32 = 1 << 3;
+const MFS_R_DELETE: u32 = 1 << 4;
+const MFS_R_EXEC: u32 = 1 << 5;
+const MFS_R_ADMIN: u32 = 1 << 6;
+const MFS_R_INHERIT: u32 = 1 << 7;
+/// 全部权利 (属主默认)。
+const MFS_R_ALL: u32 = MFS_R_TRAVERSE
+    | MFS_R_READ
+    | MFS_R_WRITE
+    | MFS_R_CREATE
+    | MFS_R_DELETE
+    | MFS_R_EXEC
+    | MFS_R_ADMIN
+    | MFS_R_INHERIT;
 
-// `mode` 的高 4 位是**节点类型** (与 ext2 `i_mode` 的 S_IFMT 同构), 低 12 位是权限。
+/// 新建目录的默认属主权利 (rwx + 增删 + 授权)。
+const MFS_RIGHTS_DIR: u32 = MFS_R_TRAVERSE
+    | MFS_R_READ
+    | MFS_R_WRITE
+    | MFS_R_CREATE
+    | MFS_R_DELETE
+    | MFS_R_EXEC
+    | MFS_R_ADMIN;
+/// 新建文件的默认属主权利 (读写 + 删除 + 授权)。
+const MFS_RIGHTS_FILE: u32 = MFS_R_READ | MFS_R_WRITE | MFS_R_DELETE | MFS_R_ADMIN;
+/// 新建软链接的默认属主权利。
+const MFS_RIGHTS_LINK: u32 = MFS_RIGHTS_FILE;
+/// 权利位掩码 (低 8 位)。
+const MFS_RIGHTS_MASK: u16 = 0xFF;
+
+// `mode` 的高 4 位是**节点类型** (与 ext2 `i_mode` 的 S_IFMT 同构), 低 8 位是属主权利。
 //
 // 为什么要它: 目录/文件之外多了软链接, 而 `vfs::Stat` / `vfs::DirEntry` 只有
 // `is_dir` 一个类型信号 —— 光看它区分不出「普通文件」与「软链接」。把类型编码进
@@ -258,7 +288,7 @@ const MFS_ROOT_INO: u32 = 1;
 // 超级块 payload 布局 (除下列区段外均为保留):
 //   +0 version / +4 block_size / +8 total_blocks / +12 ino_count / +16 alloc_hint
 //   +20 snap_count / +24 gen(u64) / +32 itab_root / +36 ino_hint
-//   / +48 快照表(8 × 24B) / +256 起预留
+//   / +40 grant_root / +44 grant_count / +48 快照表(8 × 24B) / +256 起预留
 // (MFS7 起空闲位图已移出超级块, +256 那片区域留空保留 —— 见位图头块布局;
 //  其中 `MFS_SB_PRIMARY` 从 +256 起占了 8 字节, 其余仍保留。)
 const MFS_SB_BLOCK_SIZE: usize = 4;
@@ -271,9 +301,13 @@ const MFS_SB_GEN: usize = 24;
 const MFS_SB_ITAB: usize = 32;
 /// inode 分配游标 (下次从这里开始找空槽)。
 const MFS_SB_INO_HINT: usize = 36;
+/// MFS9: 卷级 GRANT_TABLE 链首块 (0 = 空表)。
+const MFS_SB_GRANT: usize = 40;
+/// MFS9: GRANT_TABLE 条目数 (内存 / 盘上一致, 用于校验)。
+const MFS_SB_GRANT_COUNT: usize = 44;
 /// 快照表起点。
 const MFS_SB_SNAPS: usize = 48;
-/// 单条快照记录字节数: gen(u64) + itab_root/ino_hint/alloc_hint/reserved (4 × u32)。
+/// 单条快照记录字节数: gen(u64) + itab_root/ino_hint/alloc_next/grant_root (4 × u32)。
 const MFS_SNAP_REC: usize = 24;
 /// **主卷序号** (u64, 0 = 不是主卷) —— `MFS7` 起 payload `+256` 整片是保留区, 这里取头 8 字节。
 ///
@@ -474,6 +508,43 @@ static mut MFS_GC_STACK: [u32; MFS_GC_STACK_MAX] = [0; MFS_GC_STACK_MAX];
 /// GC 遍历栈顶指针 (跨函数传递, 故用静态量)。
 static mut MFS_GC_SP: usize = 0;
 
+// ---------------------------------------------------------------------------
+// MFS9: 卷级 GRANT_TABLE
+// ---------------------------------------------------------------------------
+//
+// 条目定长 24 字节 `{ ino: u64, principal: u64, rights: u32, flags: u32 }`, 按
+// `(ino, principal)` 升序。盘上是一条块链: 每块 payload = `count u32 | next u32 |
+// entries[170]`, 块头 magic "MFGT" + CRC32 (复用统一块头)。
+//
+// 与 COW 语义一致: 每次 `grant`/`revoke` 都**重建整条链**(写新块), 旧链留给快照;
+// 超级块里的 `grant_root` 指向链首, 随快照一起回滚。内存侧是定长有序数组, 查找为二分。
+const MFS_MAGIC_GRANT: u32 = 0x4D46_4754; // "MFGT"
+/// 单条授权记录的盘上字节数。
+const MFS_GRANT_ENT: usize = 24;
+/// 每块可容纳的授权条数: payload 4088 = 8 字节头 + 170 × 24。
+const MFS_GRANT_PER_BLOCK: usize = MFS_PAYLOAD / MFS_GRANT_ENT;
+/// 内存 / 盘上授权条数上限 (只受实现定长数组限制; 溢出返回 ENOSPC)。
+const MFS_MAX_GRANTS: usize = 2048;
+
+/// 一条授权 `(节点, 主体) → 权利`。`ino` 在盘上是 u64 (与设计文档一致), 内存按 u32 用。
+#[derive(Clone, Copy)]
+struct MfsGrant {
+    ino: u32,
+    principal: u64,
+    rights: u32,
+    flags: u32,
+}
+const MFS_GRANT_EMPTY: MfsGrant = MfsGrant {
+    ino: 0,
+    principal: 0,
+    rights: 0,
+    flags: 0,
+};
+static mut MFS_GRANTS: [MfsGrant; MFS_MAX_GRANTS] = [MFS_GRANT_EMPTY; MFS_MAX_GRANTS];
+static mut MFS_GRANT_COUNT: usize = 0;
+/// 当前卷 GRANT_TABLE 链首块 (0 = 空表)。
+static mut MFS_GRANT_ROOT: u32 = 0;
+
 /// 快照记录: 根恒为 `MFS_ROOT_INO`, 故只需记 inode 表索引块 + 两个分配游标 + 代际
 /// —— 有这四项就能完整重建当时的目录树与 inode 映射 (表块本身被 GC 视为快照可达)。
 #[derive(Clone, Copy)]
@@ -482,6 +553,8 @@ struct MfsSnap {
     itab: u32,
     ino_hint: u32,
     alloc_next: u32,
+    /// MFS9: 快照时刻的 GRANT_TABLE 链首 (回滚时一起恢复)。
+    grant_root: u32,
 }
 impl MfsSnap {
     const EMPTY: MfsSnap = MfsSnap {
@@ -489,6 +562,7 @@ impl MfsSnap {
         itab: 0,
         ino_hint: 0,
         alloc_next: 0,
+        grant_root: 0,
     };
 }
 static mut MFS_SNAPS: [MfsSnap; MFS_MAX_SNAP] = [MfsSnap::EMPTY; MFS_MAX_SNAP];
@@ -499,6 +573,229 @@ fn mfs_snap(i: usize) -> MfsSnap {
 fn mfs_set_snap(i: usize, s: MfsSnap) {
     unsafe {
         *core::ptr::addr_of_mut!(MFS_SNAPS).cast::<MfsSnap>().add(i) = s;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GRANT_TABLE 内存侧
+// ---------------------------------------------------------------------------
+
+fn mfs_grant_at(i: usize) -> MfsGrant {
+    unsafe { *core::ptr::addr_of!(MFS_GRANTS).cast::<MfsGrant>().add(i) }
+}
+fn mfs_set_grant_at(i: usize, g: MfsGrant) {
+    unsafe {
+        *core::ptr::addr_of_mut!(MFS_GRANTS)
+            .cast::<MfsGrant>()
+            .add(i) = g;
+    }
+}
+
+/// 按 `(ino, principal)` 排序 (插入排序; 表很小, 且只有 grant/revoke 时才排)。
+fn mfs_grants_sort() {
+    let n = unsafe { MFS_GRANT_COUNT };
+    let mut i = 1;
+    while i < n {
+        let cur = mfs_grant_at(i);
+        let mut j = i;
+        while j > 0 {
+            let prev = mfs_grant_at(j - 1);
+            let gt = prev.ino > cur.ino || (prev.ino == cur.ino && prev.principal > cur.principal);
+            if !gt {
+                break;
+            }
+            mfs_set_grant_at(j, prev);
+            j -= 1;
+        }
+        mfs_set_grant_at(j, cur);
+        i += 1;
+    }
+}
+
+/// 查找 `(ino, principal)` 的条目下标 (表须已排序)。
+fn mfs_grant_find(ino: u32, principal: u64) -> Option<usize> {
+    let n = unsafe { MFS_GRANT_COUNT };
+    let mut lo = 0usize;
+    let mut hi = n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let g = mfs_grant_at(mid);
+        if g.ino < ino || (g.ino == ino && g.principal < principal) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < n {
+        let g = mfs_grant_at(lo);
+        if g.ino == ino && g.principal == principal {
+            return Some(lo);
+        }
+    }
+    None
+}
+
+/// 主体集合在节点 `ino` 上通过 GRANT_TABLE 获得的**权利并集** (不含属主快路径)。
+fn mfs_grant_rights(ps: &[u64; 4], ino: u32) -> u32 {
+    let mut r = 0u32;
+    for &p in ps.iter() {
+        if p == 0 {
+            continue;
+        }
+        if let Some(i) = mfs_grant_find(ino, p) {
+            r |= mfs_grant_at(i).rights;
+        }
+    }
+    r
+}
+
+/// 增加/合并一条授权 (同 `(ino, principal)` 取并集)。表满返回 false。
+fn mfs_grant_add(ino: u32, principal: u64, rights: u32) -> bool {
+    if principal == 0 || rights == 0 {
+        return false;
+    }
+    if let Some(i) = mfs_grant_find(ino, principal) {
+        let mut g = mfs_grant_at(i);
+        g.rights |= rights;
+        mfs_set_grant_at(i, g);
+        return true;
+    }
+    let n = unsafe { MFS_GRANT_COUNT };
+    if n >= MFS_MAX_GRANTS {
+        return false;
+    }
+    mfs_set_grant_at(
+        n,
+        MfsGrant {
+            ino,
+            principal,
+            rights,
+            flags: 0,
+        },
+    );
+    unsafe {
+        MFS_GRANT_COUNT = n + 1;
+    }
+    mfs_grants_sort();
+    true
+}
+
+/// 撤销一条授权。条目不存在返回 false。
+fn mfs_grant_remove(ino: u32, principal: u64) -> bool {
+    let i = match mfs_grant_find(ino, principal) {
+        Some(i) => i,
+        None => return false,
+    };
+    let n = unsafe { MFS_GRANT_COUNT };
+    let mut j = i;
+    while j + 1 < n {
+        mfs_set_grant_at(j, mfs_grant_at(j + 1));
+        j += 1;
+    }
+    unsafe {
+        MFS_GRANT_COUNT = n - 1;
+    }
+    true
+}
+
+/// 从 `MFS_GRANT_ROOT` 载入整条授权链 (挂载 / 快照回滚时调用)。
+fn mfs_grants_load() -> bool {
+    let mut count = 0usize;
+    let mut root = unsafe { MFS_GRANT_ROOT };
+    let buf = mfs_c();
+    while root != 0 {
+        if count >= MFS_MAX_GRANTS || !mfs_read_blk(root, buf) || !mfs_ok(buf, MFS_MAGIC_GRANT) {
+            return false;
+        }
+        let n = read_u32(mfs_at(buf, MFS_HDR)) as usize;
+        let next = read_u32(mfs_at(buf, MFS_HDR + 4));
+        if n > MFS_GRANT_PER_BLOCK || count + n > MFS_MAX_GRANTS {
+            return false;
+        }
+        let mut j = 0usize;
+        while j < n {
+            let e = mfs_at(buf, MFS_HDR + 8 + j * MFS_GRANT_ENT);
+            let ino = read_u64(e) as u32;
+            mfs_set_grant_at(
+                count + j,
+                MfsGrant {
+                    ino,
+                    principal: read_u64(mfs_at(e, 8)),
+                    rights: read_u32(mfs_at(e, 16)),
+                    flags: read_u32(mfs_at(e, 20)),
+                },
+            );
+            j += 1;
+        }
+        count += n;
+        root = next;
+    }
+    unsafe {
+        MFS_GRANT_COUNT = count;
+    }
+    true
+}
+
+/// 把内存授权表整体 COW 成新链, 更新 `MFS_GRANT_ROOT`。落盘由调用方随后 `mfs_bmp_flush`。
+fn mfs_grants_store() -> bool {
+    mfs_grants_sort();
+    let count = unsafe { MFS_GRANT_COUNT };
+    let nblk = count.div_ceil(MFS_GRANT_PER_BLOCK);
+    let mut next = 0u32;
+    let mut i = nblk;
+    while i > 0 {
+        i -= 1;
+        let buf = mfs_c();
+        zero_bytes(buf, MFS_BLOCK);
+        let start = i * MFS_GRANT_PER_BLOCK;
+        let n = core::cmp::min(MFS_GRANT_PER_BLOCK, count - start);
+        write_u32(mfs_atm(buf, MFS_HDR), n as u32);
+        write_u32(mfs_atm(buf, MFS_HDR + 4), next);
+        let mut j = 0usize;
+        while j < n {
+            let g = mfs_grant_at(start + j);
+            let e = mfs_atm(buf, MFS_HDR + 8 + j * MFS_GRANT_ENT);
+            write_u64(e, g.ino as u64);
+            write_u64(mfs_atm(e, 8), g.principal);
+            write_u32(mfs_atm(e, 16), g.rights);
+            write_u32(mfs_atm(e, 20), g.flags);
+            j += 1;
+        }
+        next = match mfs_commit(buf, MFS_MAGIC_GRANT) {
+            Some(b) => b,
+            None => return false,
+        };
+    }
+    unsafe {
+        MFS_GRANT_ROOT = next;
+    }
+    true
+}
+
+/// 挂载时把授权链上的块强制标为占用 (它们不在目录树里, GC/位图无从发现)。
+fn mfs_mark_grant_meta(mut root: u32) {
+    let buf = mfs_c();
+    while root != 0 {
+        mfs_bmp_set(root);
+        if !mfs_read_blk(root, buf) || !mfs_ok(buf, MFS_MAGIC_GRANT) {
+            return;
+        }
+        root = read_u32(mfs_at(buf, MFS_HDR + 4));
+    }
+}
+
+/// GC 可达标记: 把一条授权链上的块全部标记为可达 (当前表 + 每张快照的表各一次)。
+fn mfs_gc_mark_grant_chain(mut root: u32, total: usize) {
+    let buf = mfs_c();
+    while root != 0 {
+        if root as usize >= total || mfs_mark_get(root) {
+            return;
+        }
+        mfs_mark_set(root, total);
+        if !mfs_read_blk(root, buf) || !mfs_ok(buf, MFS_MAGIC_GRANT) {
+            return;
+        }
+        root = read_u32(mfs_at(buf, MFS_HDR + 4));
     }
 }
 
@@ -536,11 +833,11 @@ struct MfsFd {
     path_len: u8,
     /// 打开时本服务服务的卷号 (M1b 多卷挂载: fd 类请求靠它找回该卷, 见服务循环)。
     vol: u64,
-    /// 04b: 打开者身份与**打开时判定的有效权限位** (R/W/X)。已打开的 fd 在 `chmod`
-    /// 之后仍按这份快照放行 —— 与 Unix 一致 (权限在 open 时判一次)。`cred.uid`
-    /// 同时是打开时的 uid 快照; `owner` 才是归属判定。
-    cred: Cred,
-    perm: u8,
+    /// MFS9: 打开者主体与**打开时判定的有效权利快照**。已打开的 fd 在 `grant` /
+    /// `revoke` 之后仍按这份快照放行 (与 Unix 一致: 权限在 open 时判一次)。
+    /// `owner` 是 fd 归属 (域号), 不是身份。
+    principal: u64,
+    rights: u32,
     path: [u8; TMP_PATH_MAX],
 }
 const MFS_FD_EMPTY: MfsFd = MfsFd {
@@ -549,11 +846,8 @@ const MFS_FD_EMPTY: MfsFd = MfsFd {
     is_dir: false,
     path_len: 0,
     vol: 0,
-    cred: Cred {
-        uid: MFS_UID_ROOT,
-        gid: MFS_GID_ROOT,
-    },
-    perm: 0,
+    principal: 0,
+    rights: 0,
     path: [0; TMP_PATH_MAX],
 };
 static mut MFS_FDS: [MfsFd; MFS_MAX_FD] = [MFS_FD_EMPTY; MFS_MAX_FD];
@@ -1158,6 +1452,11 @@ fn mfs_gc_mark() -> bool {
         if !mfs_gc_drain(total) {
             return false;
         }
+    }
+    // MFS9: 授权链是超级块引用的独立块链, 不在目录树里 —— 当前表与每张快照的表都要标记。
+    mfs_gc_mark_grant_chain(unsafe { MFS_GRANT_ROOT }, total);
+    for i in 0..sn {
+        mfs_gc_mark_grant_chain(mfs_snap(i).grant_root, total);
     }
     true
 }
@@ -1889,6 +2188,12 @@ fn mfs_build_super(buf: *mut u8) {
     write_u64(mfs_atm(buf, p + MFS_SB_GEN), unsafe { MFS_GEN });
     write_u32(mfs_atm(buf, p + MFS_SB_ITAB), unsafe { MFS_ITAB });
     write_u32(mfs_atm(buf, p + MFS_SB_INO_HINT), unsafe { MFS_INO_HINT });
+    // MFS9: 卷级 GRANT_TABLE 链首与条目数。
+    write_u32(mfs_atm(buf, p + MFS_SB_GRANT), unsafe { MFS_GRANT_ROOT });
+    write_u32(
+        mfs_atm(buf, p + MFS_SB_GRANT_COUNT),
+        unsafe { MFS_GRANT_COUNT } as u32,
+    );
     for i in 0..unsafe { MFS_SNAP_COUNT } {
         let s = mfs_snap(i);
         let off = p + MFS_SB_SNAPS + i * MFS_SNAP_REC;
@@ -1896,6 +2201,7 @@ fn mfs_build_super(buf: *mut u8) {
         write_u32(mfs_atm(buf, off + 8), s.itab);
         write_u32(mfs_atm(buf, off + 12), s.ino_hint);
         write_u32(mfs_atm(buf, off + 16), s.alloc_next);
+        write_u32(mfs_atm(buf, off + 20), s.grant_root);
     }
     // 主卷序号: 认领 `/mfs` 的依据 (见 `mfs_vol_claim`)。必须每次都写 —— 提交走的是
     // 「重写整块超级块」而不是原地改字段, 漏写就会把标记清掉。
@@ -2004,11 +2310,22 @@ fn mfs_load_state() -> bool {
     let mut bitmap_ok = false;
     for copy in 0..MFS_SB_COPIES {
         let buf = mfs_a();
-        if !mfs_read_blk(copy, buf) || !mfs_ok(buf, MFS_MAGIC_SUPER) {
+        if !mfs_read_blk(copy, buf) {
+            continue;
+        }
+        // 迁移模式允许按 MFS8 读取 (布局与 MFS9 相同, 只差元数据语义);
+        // 正常挂载只认本构建的 magic。
+        let magic = read_u32(buf);
+        let migrate = unsafe { MFS_MIGRATE_MODE };
+        if magic != MFS_MAGIC_SUPER && !(migrate && magic == MFS_MAGIC_SUPER_V8) {
+            continue;
+        }
+        if !mfs_ok(buf, magic) {
             continue;
         }
         let p = MFS_HDR;
-        if read_u32(mfs_at(buf, p)) != MFS_VERSION {
+        let ver = read_u32(mfs_at(buf, p));
+        if ver != MFS_VERSION && !(migrate && ver == MFS_VERSION_V8) {
             continue;
         }
         let gen = read_u64(mfs_at(buf, p + MFS_SB_GEN));
@@ -2051,6 +2368,8 @@ fn mfs_load_state() -> bool {
             // 主卷序号随内存态一起载入: 后续任何一次提交都会把它原样写回, 标记不会丢。
             MFS_PRIMARY_SERIAL = read_u64(mfs_at(buf, p + MFS_SB_PRIMARY));
             MFS_ITAB_CACHE_IDX = u32::MAX;
+            // MFS9: 授权表链首随超级块载入。
+            MFS_GRANT_ROOT = read_u32(mfs_at(buf, p + MFS_SB_GRANT));
         }
         // 位图窗口必须容得下本卷的 bb 页 (首次挂载时 `mfs_main` 已按卷容量预算过)。
         if !mfs_win_ensure(bb) {
@@ -2058,6 +2377,13 @@ fn mfs_load_state() -> bool {
         }
         // 索引块内容载入内存镜像。
         if !mfs_itab_reload() {
+            continue;
+        }
+        // 授权表 (C 缓冲, 不碰 A 里的超级块内容)。
+        if !mfs_grants_load() {
+            continue;
+        }
+        if unsafe { MFS_GRANT_COUNT } as u32 != read_u32(mfs_at(buf, p + MFS_SB_GRANT_COUNT)) {
             continue;
         }
         for i in 0..scount {
@@ -2069,6 +2395,7 @@ fn mfs_load_state() -> bool {
                     itab: read_u32(mfs_at(buf, off + 8)),
                     ino_hint: read_u32(mfs_at(buf, off + 12)),
                     alloc_next: read_u32(mfs_at(buf, off + 16)),
+                    grant_root: read_u32(mfs_at(buf, off + 20)),
                 },
             );
         }
@@ -2094,6 +2421,11 @@ fn mfs_load_state() -> bool {
         mfs_mark_itab_meta(unsafe { MFS_ITAB });
         for i in 0..unsafe { MFS_SNAP_COUNT } {
             mfs_mark_itab_meta(mfs_snap(i).itab);
+        }
+        // MFS9: 授权链不在目录树里, 位图若漏标会被分配出去 —— 当前表与每张快照的表都要保留。
+        mfs_mark_grant_meta(unsafe { MFS_GRANT_ROOT });
+        for i in 0..unsafe { MFS_SNAP_COUNT } {
+            mfs_mark_grant_meta(mfs_snap(i).grant_root);
         }
     } else if !mfs_rebuild_bitmap() {
         return false;
@@ -2336,6 +2668,9 @@ fn mfs_format() -> bool {
         MFS_INO_HINT = MFS_ROOT_INO + 1;
         MFS_ITAB = 0;
         MFS_ITAB_CACHE_IDX = u32::MAX;
+        // MFS9: 新卷的授权表从空开始。
+        MFS_GRANT_COUNT = 0;
+        MFS_GRANT_ROOT = 0;
         // 整个位图窗口清零 (含末尾余量), 让 CRC 可复现。
         for i in 0..bb * MFS_BLOCK {
             *mfs_bmp_byte(i) = 0;
@@ -2362,17 +2697,7 @@ fn mfs_format() -> bool {
     let buf = mfs_a();
     zero_bytes(buf, MFS_BLOCK);
     mfs_dir_init_empty(buf);
-    mfs_init_meta(
-        buf,
-        true,
-        MFS_FTYPE_DIR,
-        0,
-        Cred {
-            uid: MFS_UID_ROOT,
-            gid: MFS_GID_ROOT,
-        },
-        MFS_MODE_DIR,
-    );
+    mfs_init_meta(buf, true, MFS_FTYPE_DIR, identity::SYSTEM_ROOT, MFS_R_ALL);
     let root = match mfs_commit(buf, MFS_MAGIC_DIR) {
         Some(b) => b,
         None => return false,
@@ -2387,6 +2712,19 @@ fn mfs_format() -> bool {
     unsafe {
         MFS_INO_COUNT = 1;
         MFS_INO_HINT = MFS_ROOT_INO + 1;
+    }
+    // 根目录对公共角色开放全部权利: 没有隐式 root, 新会话要进入这棵树必须有一条显式
+    // grant。这是当前「引导期所有人都在同一工作区」的等价物, 后续收紧只需改这一条。
+    if !mfs_grant_add(MFS_ROOT_INO, identity::ROLE_ALL, MFS_R_ALL) {
+        return false;
+    }
+    // 匿名会话 (未绑定主体的运行期域) 回退为 `guest`; 根目录同样对它开放穿越,
+    // 具体可见范围由各子目录的 grant 决定。
+    if !mfs_grant_add(MFS_ROOT_INO, identity::GUEST, MFS_R_ALL) {
+        return false;
+    }
+    if !mfs_grants_store() {
+        return false;
     }
     mfs_bmp_flush()
 }
@@ -2408,34 +2746,17 @@ fn mfs_meta_off(is_dir: bool) -> usize {
 }
 
 fn mfs_get_mode(buf: *const u8, is_dir: bool) -> u16 {
-    read_u16(mfs_at(buf, mfs_meta_off(is_dir) + MFS_META_MODE))
+    read_u16(mfs_at(buf, mfs_meta_off(is_dir) + MFS_META_RIGHTS))
 }
-/// 设置权限位 (低 12 位), **保留**高 4 位的节点类型 —— 类型随节点固定, `chmod` 不该
-/// 把文件改成目录 (或被软链接的形式掩盖)。
-fn mfs_set_mode(buf: *mut u8, is_dir: bool, v: u16) {
-    let off = mfs_meta_off(is_dir) + MFS_META_MODE;
-    let ty = read_u16(mfs_at(buf, off)) & MFS_FTYPE_MASK;
-    write_u16(mfs_atm(buf, off), ty | (v & MFS_MODE_MASK));
+fn mfs_get_rights(buf: *const u8, is_dir: bool) -> u32 {
+    (mfs_get_mode(buf, is_dir) & MFS_RIGHTS_MASK) as u32
 }
-fn mfs_get_owner(buf: *const u8, is_dir: bool) -> u16 {
-    read_u16(mfs_at(buf, mfs_meta_off(is_dir) + MFS_META_OWNER))
+/// MFS9: 节点属主主体 (元数据 `+32`)。
+fn mfs_get_principal(buf: *const u8, is_dir: bool) -> u64 {
+    read_u64(mfs_at(buf, mfs_meta_off(is_dir) + MFS_META_PRINCIPAL))
 }
-fn mfs_set_owner(buf: *mut u8, is_dir: bool, v: u16) {
-    write_u16(mfs_atm(buf, mfs_meta_off(is_dir) + MFS_META_OWNER), v);
-}
-/// 04b: 节点属主 uid (元数据 `+32`)。
-fn mfs_get_uid(buf: *const u8, is_dir: bool) -> u16 {
-    read_u16(mfs_at(buf, mfs_meta_off(is_dir) + MFS_META_UID))
-}
-fn mfs_set_uid(buf: *mut u8, is_dir: bool, v: u16) {
-    write_u16(mfs_atm(buf, mfs_meta_off(is_dir) + MFS_META_UID), v);
-}
-/// 04b: 节点属组 gid (元数据 `+34`)。
-fn mfs_get_gid(buf: *const u8, is_dir: bool) -> u16 {
-    read_u16(mfs_at(buf, mfs_meta_off(is_dir) + MFS_META_GID))
-}
-fn mfs_set_gid(buf: *mut u8, is_dir: bool, v: u16) {
-    write_u16(mfs_atm(buf, mfs_meta_off(is_dir) + MFS_META_GID), v);
+fn mfs_set_principal(buf: *mut u8, is_dir: bool, v: u64) {
+    write_u64(mfs_atm(buf, mfs_meta_off(is_dir) + MFS_META_PRINCIPAL), v);
 }
 fn mfs_get_nlink(buf: *const u8, is_dir: bool) -> u32 {
     read_u32(mfs_at(buf, mfs_meta_off(is_dir) + MFS_META_NLINK))
@@ -2465,18 +2786,15 @@ fn mfs_set_atime(buf: *mut u8, is_dir: bool, v: u64) {
 /// 初始化一个新建节点的元数据 (nlink = 1, 三个时间同刻)。
 ///
 /// `ftype` 是 `mode` 高 4 位的节点类型 (文件 / 目录 / 软链接); 节点刚清零过, 类型位
-/// 必须在这里写入 —— `mfs_set_mode` 是"保留类型"的, 零值下它只能写权限。
-fn mfs_init_meta(buf: *mut u8, is_dir: bool, ftype: u16, owner: u16, cred: Cred, mode: u16) {
+/// 必须在这里写入 —— `mfs_set_mode` 是"保留类型"的, 零值下它只能写权利。
+fn mfs_init_meta(buf: *mut u8, is_dir: bool, ftype: u16, owner_principal: u64, rights: u32) {
     let now = mfs_now();
-    let off = mfs_meta_off(is_dir) + MFS_META_MODE;
+    let off = mfs_meta_off(is_dir) + MFS_META_RIGHTS;
     write_u16(
         mfs_atm(buf, off),
-        (ftype & MFS_FTYPE_MASK) | (mode & MFS_MODE_MASK),
+        (ftype & MFS_FTYPE_MASK) | ((rights as u16) & MFS_RIGHTS_MASK),
     );
-    mfs_set_owner(buf, is_dir, owner);
-    // 04b: 新节点的属主 / 属组 = 发起者身份 (`owner` 仍是创建者域号, 仅供诊断)。
-    mfs_set_uid(buf, is_dir, cred.uid);
-    mfs_set_gid(buf, is_dir, cred.gid);
+    mfs_set_principal(buf, is_dir, owner_principal);
     mfs_set_nlink(buf, is_dir, 1);
     mfs_set_mtime(buf, is_dir, now);
     mfs_set_ctime(buf, is_dir, now);
@@ -4278,7 +4596,7 @@ fn mfs_truncate(ino: u32, new_size: u64) -> u64 {
 ///
 /// 目标已存在时的语义: 都是文件 → 覆盖; 目标是非空目录 / 类型不匹配 → 拒绝。
 /// 移动目录时拒绝把它移进自己的子孙 (会形成环)。
-fn mfs_rename(src: &str, dst: &str, cred: Cred) -> u64 {
+fn mfs_rename(src: &str, dst: &str, ps: &[u64; 4]) -> u64 {
     let mut sc = [0u8; TMP_PATH_MAX];
     let mut dc = [0u8; TMP_PATH_MAX];
     let sn = match mfs_normalize(src, &mut sc) {
@@ -4296,6 +4614,10 @@ fn mfs_rename(src: &str, dst: &str, cred: Cred) -> u64 {
     // 同一路径: 无事可做 (POSIX 里也算成功)。
     if sn == dn && sc[..sn] == dc[..dn] {
         return 1;
+    }
+    // 逐级穿越 (源与目标都要求各层目录 TRAVERSE)。
+    if !mfs_check_traverse(&sc[..sn], ps) || !mfs_check_traverse(&dc[..dn], ps) {
+        return mfs_err(MFS_EACCES);
     }
     // 源必须存在。**不跟随末段软链接**: `mv link dst` 移动的是链接本身。
     let s_ino = match mfs_resolve_no_follow(&sc[..sn]) {
@@ -4316,7 +4638,7 @@ fn mfs_rename(src: &str, dst: &str, cred: Cred) -> u64 {
     if s_is_dir && dn > sn && dc[..sn] == sc[..sn] && dc[sn] == b'/' {
         return u64::MAX;
     }
-    // 04b: 源父目录 W+X (root 直通); sticky 时再限「节点属主 / 目录属主 / uid 0」。
+    // 源父目录 W (改名即摘掉旧名字)。
     let mut ssplit = sn;
     while ssplit > 1 && sc[ssplit - 1] != b'/' {
         ssplit -= 1;
@@ -4326,18 +4648,11 @@ fn mfs_rename(src: &str, dst: &str, cred: Cred) -> u64 {
         Some(x) => x,
         None => return mfs_err(MFS_ENOENT),
     };
-    if !mfs_check_dir_ino(sparent_ino, cred, MFS_ACC_W | MFS_ACC_X) {
+    if !mfs_check_dir_ino(sparent_ino, ps, MFS_R_WRITE) {
         return mfs_err(MFS_EACCES);
     }
-    if mfs_get_mode(mfs_a(), true) & 0o1000 != 0 && cred.uid != MFS_UID_ROOT {
-        let s_uid = if mfs_read_blk(sblock, mfs_s()) {
-            mfs_get_uid(mfs_s(), s_is_dir)
-        } else {
-            MFS_UID_ROOT
-        };
-        if cred.uid != mfs_get_uid(mfs_a(), true) && cred.uid != s_uid {
-            return mfs_err(MFS_EACCES);
-        }
+    if !mfs_can_delete(s_ino, sblock, sparent_ino, ps) {
+        return mfs_err(MFS_EACCES);
     }
     // 目标父路径与末分量。
     let mut split = dn;
@@ -4353,6 +4668,8 @@ fn mfs_rename(src: &str, dst: &str, cred: Cred) -> u64 {
     // 同样**不跟随**: 目标是一个悬空软链接时它「已存在」, 必须按已存在处理, 否则
     // 会往目录里插出两条同名的条目。
     if let Some(d_ino) = mfs_resolve_no_follow(&dc[..dn]) {
+        // 先保存目标条目的位置: 下面的权限检查/父目录解析会复用 `MFS_LEAF`。
+        let dloc = unsafe { MFS_LEAF };
         let dblk = match mfs_ino_block(d_ino) {
             Some(b) if b != 0 => b,
             _ => return u64::MAX,
@@ -4367,8 +4684,14 @@ fn mfs_rename(src: &str, dst: &str, cred: Cred) -> u64 {
         if d_typ == MFS_TYPE_DIR && mfs_dir_is_empty(d_ino) != Some(true) {
             return u64::MAX; // 目标目录非空
         }
-        // 刚解析完目标, `MFS_LEAF` 就是指向它的那条条目。
-        let dloc = unsafe { MFS_LEAF };
+        // 覆盖目标 = 删除目标名字。
+        let dparent_ino = match mfs_resolve(&dc[..dparent_end]) {
+            Some(x) => x,
+            None => return mfs_err(MFS_ENOENT),
+        };
+        if !mfs_can_delete(d_ino, dblk, dparent_ino, ps) {
+            return mfs_err(MFS_EACCES);
+        }
         if !mfs_dir_delete(&dloc) {
             return u64::MAX;
         }
@@ -4381,8 +4704,8 @@ fn mfs_rename(src: &str, dst: &str, cred: Cred) -> u64 {
         Some(x) => x,
         None => return mfs_err(MFS_ENOENT),
     };
-    // 04b: 目标父目录 W+X (root 直通)。
-    if !mfs_check_dir_ino(dparent_ino, cred, MFS_ACC_W | MFS_ACC_X) {
+    // 目标父目录 CREATE + WRITE。
+    if !mfs_check_dir_ino(dparent_ino, ps, MFS_R_CREATE | MFS_R_WRITE) {
         return mfs_err(MFS_EACCES);
     }
     if !mfs_dir_insert(dparent_ino, dcomp, s_ino, s_typ) {
@@ -4399,26 +4722,24 @@ fn mfs_rename(src: &str, dst: &str, cred: Cred) -> u64 {
     1
 }
 
-/// 修改 `path` 的权限位 (低 12 位), 成功返回 1。
-///
-/// 04b: 仅**节点属主**或 `uid 0` 可改 (否则 `EPERM`)。
-fn mfs_chmod(path: &str, mode: u16, cred: Cred) -> u64 {
+/// 解析路径并读出节点 (A 缓冲), 返回 `(ino, block, is_dir, magic)`。
+fn mfs_resolve_node(path: &str) -> Result<(u32, u32, bool, u32), u64> {
     let mut canon = [0u8; TMP_PATH_MAX];
     let n = match mfs_normalize(path, &mut canon) {
         Some(n) => n,
-        None => return u64::MAX,
+        None => return Err(u64::MAX),
     };
     let ino = match mfs_resolve(&canon[..n]) {
         Some(x) => x,
-        None => return mfs_err(MFS_ENOENT),
+        None => return Err(mfs_err(MFS_ENOENT)),
     };
     let block = match mfs_ino_block(ino) {
         Some(b) if b != 0 => b,
-        _ => return u64::MAX,
+        _ => return Err(u64::MAX),
     };
     let a = mfs_a();
     if !mfs_read_blk(block, a) {
-        return mfs_err(MFS_EIO);
+        return Err(mfs_err(MFS_EIO));
     }
     let (is_dir, magic) = if mfs_ok(a, MFS_MAGIC_DIR) {
         (true, MFS_MAGIC_DIR)
@@ -4427,59 +4748,89 @@ fn mfs_chmod(path: &str, mode: u16, cred: Cred) -> u64 {
     } else if mfs_ok(a, MFS_MAGIC_LINK) {
         (false, MFS_MAGIC_LINK)
     } else {
-        return mfs_err(MFS_EIO);
+        return Err(mfs_err(MFS_EIO));
     };
-    if cred.uid != MFS_UID_ROOT && cred.uid != mfs_get_uid(a, is_dir) {
+    Ok((ino, block, is_dir, magic))
+}
+
+/// `grant <path> <principal> <rights>`: 给主体增加权利。成功返回 1。
+///
+/// 门禁: 调用方在该节点上须有 `ADMIN` (属主默认具备)。授权是显式操作, 没有隐式 root。
+fn mfs_grant(path: &str, principal: u64, rights: u32, ps: &[u64; 4]) -> u64 {
+    if principal == 0 || rights == 0 || rights & !MFS_R_ALL != 0 {
+        return mfs_err(MFS_EINVAL);
+    }
+    let (ino, _blk, is_dir, _magic) = match mfs_resolve_node(path) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    if !mfs_check_access(mfs_a(), is_dir, ino, ps, MFS_R_ADMIN) {
         return mfs_err(MFS_EPERM);
     }
-    mfs_set_mode(a, is_dir, mode);
-    mfs_touch_ctime(a, is_dir);
-    if mfs_commit_object(ino, a, magic).is_none() {
+    if !mfs_grant_add(ino, principal, rights) {
+        return mfs_err(MFS_ENOSPC);
+    }
+    if !mfs_grants_store() || !mfs_bmp_flush() {
         return u64::MAX;
     }
     1
 }
 
-/// 修改 `path` 的属主 / 属组 (04b)。成功返回 1。
-///
-/// 仅 `uid 0` 可改 (最小实现; 演进项: 属主可把自己文件的 gid 改到所属组)。
-fn mfs_chown(path: &str, uid: u16, gid: u16, cred: Cred) -> u64 {
-    let mut canon = [0u8; TMP_PATH_MAX];
-    let n = match mfs_normalize(path, &mut canon) {
-        Some(n) => n,
-        None => return u64::MAX,
-    };
-    let ino = match mfs_resolve(&canon[..n]) {
-        Some(x) => x,
-        None => return mfs_err(MFS_ENOENT),
-    };
-    let block = match mfs_ino_block(ino) {
-        Some(b) if b != 0 => b,
-        _ => return u64::MAX,
-    };
-    let a = mfs_a();
-    if !mfs_read_blk(block, a) {
-        return mfs_err(MFS_EIO);
+/// `revoke <path> <principal>`: 撤销某主体的授权 (含其 ADMIN)。成功返回 1。
+fn mfs_revoke(path: &str, principal: u64, ps: &[u64; 4]) -> u64 {
+    if principal == 0 {
+        return mfs_err(MFS_EINVAL);
     }
-    let (is_dir, magic) = if mfs_ok(a, MFS_MAGIC_DIR) {
-        (true, MFS_MAGIC_DIR)
-    } else if mfs_ok(a, MFS_MAGIC_FILE) {
-        (false, MFS_MAGIC_FILE)
-    } else if mfs_ok(a, MFS_MAGIC_LINK) {
-        (false, MFS_MAGIC_LINK)
-    } else {
-        return mfs_err(MFS_EIO);
+    let (ino, _blk, is_dir, _magic) = match mfs_resolve_node(path) {
+        Ok(x) => x,
+        Err(e) => return e,
     };
-    if cred.uid != MFS_UID_ROOT {
+    if !mfs_check_access(mfs_a(), is_dir, ino, ps, MFS_R_ADMIN) {
         return mfs_err(MFS_EPERM);
     }
-    mfs_set_uid(a, is_dir, uid);
-    mfs_set_gid(a, is_dir, gid);
-    mfs_touch_ctime(a, is_dir);
-    if mfs_commit_object(ino, a, magic).is_none() {
+    if !mfs_grant_remove(ino, principal) {
+        return mfs_err(MFS_ENOENT);
+    }
+    if !mfs_grants_store() || !mfs_bmp_flush() {
         return u64::MAX;
     }
     1
+}
+
+/// `grants <path>`: 列出节点的授权条目 (`vfs::GrantRec`), 返回字节数。
+///
+/// 门禁: `READ` (可读即可审计, 不要求 ADMIN)。
+fn mfs_grants_list(path: &str, out: *mut u8, ps: &[u64; 4]) -> u64 {
+    let (ino, _blk, is_dir, _magic) = match mfs_resolve_node(path) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    if !mfs_check_access(mfs_a(), is_dir, ino, ps, MFS_R_READ | MFS_R_ADMIN) {
+        return mfs_err(MFS_EACCES);
+    }
+    let cap = vfs::RESULT_PAGE_SIZE / core::mem::size_of::<vfs::GrantRec>();
+    let mut n = 0usize;
+    let count = unsafe { MFS_GRANT_COUNT };
+    let mut i = 0usize;
+    while i < count && n < cap {
+        let g = mfs_grant_at(i);
+        if g.ino == ino {
+            let rec = vfs::GrantRec {
+                principal: g.principal,
+                rights: g.rights,
+                flags: g.flags,
+            };
+            unsafe {
+                core::ptr::write_unaligned(
+                    out.add(n * core::mem::size_of::<vfs::GrantRec>()) as *mut vfs::GrantRec,
+                    rec,
+                );
+            }
+            n += 1;
+        }
+        i += 1;
+    }
+    (n * core::mem::size_of::<vfs::GrantRec>()) as u64
 }
 
 /// 把一个目录块里的所有有效条目写成 `DirEntry`, 累加到 `count` (上限 `RESULT_MAX_ENTRIES`)。
@@ -4515,9 +4866,8 @@ fn mfs_dir_emit(buf: *const u8, out: *mut vfs::DirEntry, count: &mut usize) {
                     de.size = mfs_file_size(s);
                 }
                 de.mode = mfs_get_mode(s, is_dir);
-                de.owner = mfs_get_owner(s, is_dir);
-                de.uid = mfs_get_uid(s, is_dir);
-                de.gid = mfs_get_gid(s, is_dir);
+                de.owner = mfs_get_principal(s, is_dir);
+                de.rights = mfs_get_rights(s, is_dir);
                 de.nlink = mfs_get_nlink(s, is_dir);
                 de.mtime = mfs_get_mtime(s, is_dir);
             }
@@ -4575,7 +4925,7 @@ fn mfs_readdir(ino: u32, out: *mut vfs::DirEntry) -> u64 {
 // fd 表 (按路径)
 // ---------------------------------------------------------------------------
 
-fn mfs_fd_alloc(path: &[u8], is_dir: bool, owner: u64, cred: Cred, perm: u8) -> u64 {
+fn mfs_fd_alloc(path: &[u8], is_dir: bool, owner: u64, principal: u64, rights: u32) -> u64 {
     for i in 0..MFS_MAX_FD {
         unsafe {
             let s = &mut *core::ptr::addr_of_mut!(MFS_FDS).cast::<MfsFd>().add(i);
@@ -4583,8 +4933,8 @@ fn mfs_fd_alloc(path: &[u8], is_dir: bool, owner: u64, cred: Cred, perm: u8) -> 
                 s.used = true;
                 s.owner = owner;
                 s.is_dir = is_dir;
-                s.cred = cred;
-                s.perm = perm;
+                s.principal = principal;
+                s.rights = rights;
                 s.path_len = path.len() as u8;
                 // 绑定分配时所在的卷: 之后这个 fd 上的请求可能落在别的卷被处理
                 // (服务循环按请求切卷), 靠它把请求拉回本 fd 所属的那一卷。
@@ -4645,11 +4995,13 @@ fn mfs_fd_free(fd: u32, from: u64) -> u64 {
 /// FS 自测: fd 归属校验。造一个属于域 4242 的 fd, 确认本域可用、别的域 (含 root)
 /// 被拒、关闭后不可再访问。只动内存 fd 表, 不触盘。
 fn mfs_fd_owner_selftest() {
-    let cred = Cred {
-        uid: MFS_UID_USER,
-        gid: MFS_GID_USER,
-    };
-    let fd = mfs_fd_alloc(b"/.fd-owner-selftest", false, 4242, cred, 0o6);
+    let fd = mfs_fd_alloc(
+        b"/.fd-owner-selftest",
+        false,
+        4242,
+        identity::user(1000),
+        0o6,
+    );
     if fd == u64::MAX {
         println("mfs: fd-owner self-test FAILED (fd table full)");
         return;
@@ -4693,68 +5045,39 @@ fn mfs_is_err(v: u64) -> bool {
     (v >> 48) == 0xFFFF
 }
 
-/// 主体身份 (`uid`/`gid` 与落盘字段同宽, u16)。
-#[derive(Clone, Copy)]
-struct Cred {
-    uid: u16,
-    gid: u16,
-}
-
-/// 引导期长期服务域数 (与内核 `kernel/src/domain.rs` 的 `BOOT_DOMAINS` 对齐)。
+/// 发起者主体集合: 由内核按 `msg.from` 返回 (不可伪造)。
 ///
-/// **只作为查不到内核身份时的回退**: 域 id `< 本值` = 引导期服务域 => `0:0`,
-/// `>= 本值` = 运行期新建域 => `1000:1000`。正常情况下身份由内核按域记录
-/// (经 `SYS_CRED` 的只读查询取得), 于是 `whoami` / `id` 与 `chmod` / `chown`
-/// 的判定用的是**同一份** uid/gid。
-const MFS_BOOT_DOMAINS: u64 = 26;
-const MFS_UID_ROOT: u16 = 0;
-const MFS_GID_ROOT: u16 = 0;
-const MFS_UID_USER: u16 = 1000;
-const MFS_GID_USER: u16 = 1000;
-
-fn mfs_cred_of(domain: u64) -> Cred {
-    // 域号来自内核填写的 `msg.from`, 不可伪造; 身份读内核记录, 因此 `su` 之后
-    // 文件服务的权限判定立即跟随 (不再按域号静态推断)。
-    if let Some((uid, gid)) = sys_cred_of(domain) {
-        return Cred { uid, gid };
-    }
-    if domain < MFS_BOOT_DOMAINS {
-        Cred {
-            uid: MFS_UID_ROOT,
-            gid: MFS_GID_ROOT,
-        }
-    } else {
-        Cred {
-            uid: MFS_UID_USER,
-            gid: MFS_GID_USER,
+/// 未绑定的运行期域 (例如新 spawn 的程序) 回退为 `guest` —— 它没有任何用户的权威,
+/// 只能靠显式 grant 获得访问; 不会被误当成 root 或某个登录用户。
+fn mfs_principals_of(domain: u64) -> [u64; 4] {
+    if let Some(set) = sys_principal_of(domain) {
+        if set.iter().any(|&p| p != 0) {
+            return set;
         }
     }
+    [identity::GUEST, 0, 0, 0]
 }
 
-/// 访问类型位 (与 rwx 位同序)。
-const MFS_ACC_R: u8 = 0o4;
-const MFS_ACC_W: u8 = 0o2;
-const MFS_ACC_X: u8 = 0o1;
-
-/// `cred` 对节点 (块已在缓冲中) 的**有效权限位**。`uid 0` => 全放行 (`0o7`)。
-fn mfs_effective_perm(buf: *const u8, is_dir: bool, cred: Cred) -> u8 {
-    if cred.uid == MFS_UID_ROOT {
-        return 0o7;
-    }
-    let mode = mfs_get_mode(buf, is_dir) & 0o777;
-    let shift = if cred.uid == mfs_get_uid(buf, is_dir) {
-        6
-    } else if cred.gid == mfs_get_gid(buf, is_dir) {
-        3
+/// 主体集合在节点 (块已在缓冲中) 上的**有效权利**。
+///
+/// 顺序即性能路径: 属主快路径只做一次 `u64` 比较; 否则查 GRANT_TABLE 取并集。
+/// `ADMIN` 覆盖读/写/删除/授权 (但不绕过父目录的 `TRAVERSE`)。
+fn mfs_effective_rights(buf: *const u8, is_dir: bool, ino: u32, ps: &[u64; 4]) -> u32 {
+    let owner = mfs_get_principal(buf, is_dir);
+    let mut r = if ps.iter().any(|&p| p != 0 && p == owner) {
+        mfs_get_rights(buf, is_dir)
     } else {
-        0
+        mfs_grant_rights(ps, ino)
     };
-    ((mode >> shift) & 0o7) as u8
+    if r & MFS_R_ADMIN != 0 {
+        r = MFS_R_ALL;
+    }
+    r
 }
 
-/// `cred` 是否具备 `want` (R/W/X 位组合)。
-fn mfs_check_access(buf: *const u8, is_dir: bool, cred: Cred, want: u8) -> bool {
-    mfs_effective_perm(buf, is_dir, cred) & want == want
+/// 主体集合是否具备 `want` 权利。
+fn mfs_check_access(buf: *const u8, is_dir: bool, ino: u32, ps: &[u64; 4], want: u32) -> bool {
+    mfs_effective_rights(buf, is_dir, ino, ps) & want == want
 }
 
 /// 目录 `ino` 的节点块读进 A 缓冲, 返回 `(is_dir=true, ok)`。仅用于目录类检查。
@@ -4766,23 +5089,246 @@ fn mfs_load_dir(ino: u32) -> bool {
 }
 
 /// 对**父目录 inode** 做 `want` 检查 (路径类操作的公共入口)。父目录读失败即拒绝。
-fn mfs_check_dir_ino(dir_ino: u32, cred: Cred, want: u8) -> bool {
-    mfs_load_dir(dir_ino) && mfs_check_access(mfs_a(), true, cred, want)
+fn mfs_check_dir_ino(dir_ino: u32, ps: &[u64; 4], want: u32) -> bool {
+    mfs_load_dir(dir_ino) && mfs_check_access(mfs_a(), true, dir_ino, ps, want)
 }
 
-/// 路径可达性 (STAT / LSTAT / READLINK): 末段的父目录需具备 X (穿越)。root 直通。
-fn mfs_check_traverse(canon: &[u8], cred: Cred) -> bool {
-    if cred.uid == MFS_UID_ROOT {
-        return true;
+/// 检查单个目录节点的 `TRAVERSE`。
+fn mfs_check_dir_traverse(ino: u32, ps: &[u64; 4]) -> bool {
+    mfs_load_dir(ino) && mfs_check_access(mfs_a(), true, ino, ps, MFS_R_TRAVERSE)
+}
+
+/// 路径可达性: 对每一级**目录前缀**要求 `TRAVERSE` (含根)。
+///
+/// 末段不做目录检查 —— 由调用方按节点类型另判 (`open` 要 READ, 删除要 DELETE 等)。
+fn mfs_check_traverse(canon: &[u8], ps: &[u64; 4]) -> bool {
+    if !mfs_check_dir_traverse(MFS_ROOT_INO, ps) {
+        return false;
     }
-    let mut split = canon.len();
-    while split > 1 && canon[split - 1] != b'/' {
-        split -= 1;
+    let mut end = 1usize;
+    while end < canon.len() {
+        if canon[end] == b'/' {
+            let ino = match mfs_resolve(&canon[..end]) {
+                Some(x) => x,
+                None => return false,
+            };
+            if !mfs_check_dir_traverse(ino, ps) {
+                return false;
+            }
+        }
+        end += 1;
     }
-    let parent_end = if split > 1 { split - 1 } else { 1 };
-    match mfs_resolve(&canon[..parent_end]) {
-        Some(p) => mfs_check_dir_ino(p, cred, MFS_ACC_X),
-        None => false,
+    true
+}
+
+/// 检查任意节点块 (用 S 缓冲, 不碰 A/B/C 里的目录解析状态) 的权利。
+fn mfs_check_ino_rights(ino: u32, blk: u32, ps: &[u64; 4], want: u32) -> bool {
+    if blk == 0 {
+        return false;
+    }
+    let s = mfs_s();
+    if !mfs_read_blk(blk, s) {
+        return false;
+    }
+    let is_dir = if mfs_ok(s, MFS_MAGIC_DIR) {
+        true
+    } else if mfs_ok(s, MFS_MAGIC_FILE) || mfs_ok(s, MFS_MAGIC_LINK) {
+        false
+    } else {
+        return false;
+    };
+    mfs_check_access(s, is_dir, ino, ps, want)
+}
+
+/// 删除一个名字所需的权限: 节点 `DELETE`, 或父目录 `ADMIN`。
+fn mfs_can_delete(ino: u32, blk: u32, parent_ino: u32, ps: &[u64; 4]) -> bool {
+    mfs_check_ino_rights(ino, blk, ps, MFS_R_DELETE)
+        || mfs_check_dir_ino(parent_ino, ps, MFS_R_ADMIN)
+}
+
+/// 旧 `rwx` 三段位 → 属主权利。
+fn mfs_migrate_owner_rights(mode: u16, is_dir: bool) -> u32 {
+    let mut r = MFS_R_ADMIN | MFS_R_DELETE;
+    if is_dir {
+        r |= MFS_R_CREATE;
+    }
+    let b = (mode >> 6) & 7;
+    if b & 4 != 0 {
+        r |= MFS_R_READ;
+    }
+    if b & 2 != 0 {
+        r |= MFS_R_WRITE;
+    }
+    if b & 1 != 0 {
+        r |= MFS_R_EXEC | MFS_R_TRAVERSE;
+    }
+    r
+}
+
+/// 旧 `rwx` 三位 → 授权权利 (group / other)。
+fn mfs_migrate_bits(bits: u16, is_dir: bool) -> u32 {
+    let mut r = 0u32;
+    if bits & 4 != 0 {
+        r |= MFS_R_READ;
+    }
+    if bits & 2 != 0 {
+        r |= MFS_R_WRITE;
+    }
+    if bits & 1 != 0 {
+        r |= MFS_R_EXEC | MFS_R_TRAVERSE;
+        if is_dir {
+            r |= MFS_R_CREATE;
+        }
+    }
+    r
+}
+
+/// 迁移单个节点: 老 `mode/uid/gid` → `rights/owner_principal`, 并按老的 group/other
+/// 位补 grant。`commit_object` 会 COW 对象块并更新 inode 表槽。
+fn mfs_migrate_node(ino: u32, blk: u32) -> bool {
+    let a = mfs_a();
+    if !mfs_read_blk(blk, a) {
+        return false;
+    }
+    let (is_dir, magic) = if mfs_ok(a, MFS_MAGIC_DIR) {
+        (true, MFS_MAGIC_DIR)
+    } else if mfs_ok(a, MFS_MAGIC_FILE) {
+        (false, MFS_MAGIC_FILE)
+    } else if mfs_ok(a, MFS_MAGIC_LINK) {
+        (false, MFS_MAGIC_LINK)
+    } else {
+        return false;
+    };
+    let meta = mfs_meta_off(is_dir);
+    let old_mode = read_u16(mfs_at(a, meta + MFS_META_RIGHTS));
+    let uid = read_u16(mfs_at(a, meta + MFS_META_PRINCIPAL));
+    let gid = read_u16(mfs_at(a, meta + MFS_META_PRINCIPAL + 2));
+    let principal = if uid == 0 {
+        identity::SYSTEM_ROOT
+    } else {
+        identity::user(uid as u64)
+    };
+    let rights = mfs_migrate_owner_rights(old_mode, is_dir);
+    write_u16(
+        mfs_atm(a, meta + MFS_META_RIGHTS),
+        (old_mode & MFS_FTYPE_MASK) | rights as u16,
+    );
+    mfs_set_principal(a, is_dir, principal);
+    mfs_touch_ctime(a, is_dir);
+    if mfs_commit_object(ino, a, magic).is_none() {
+        return false;
+    }
+    let other = mfs_migrate_bits(old_mode & 7, is_dir);
+    if other != 0 && !mfs_grant_add(ino, identity::ROLE_ALL, other) {
+        return false;
+    }
+    let group = mfs_migrate_bits((old_mode >> 3) & 7, is_dir);
+    if group != 0 && !mfs_grant_add(ino, identity::role(gid as u64), group) {
+        return false;
+    }
+    true
+}
+
+/// 把 MFS8 卷就地迁移到 MFS9 (`mfs.migrate`)。成功返回 1。
+///
+/// 迁移是**显式**操作: 只接受卷首确实是 MFS8 的卷; 失败可重试, 不会自动改写旧卷。
+fn mfs_migrate_volume(vol: u64) -> u64 {
+    if !mfs_commit_flush() {
+        return u64::MAX;
+    }
+    // 确认卷首有可读的 MFS8 超级块 (两份副本任一)。
+    let mut is_v8 = false;
+    for copy in 0..MFS_SB_COPIES {
+        let buf = mfs_a();
+        if !mfs_read_blk(copy, buf) {
+            continue;
+        }
+        if read_u32(buf) == MFS_MAGIC_SUPER_V8 && mfs_ok(buf, MFS_MAGIC_SUPER_V8) {
+            is_v8 = true;
+        }
+    }
+    if !is_v8 {
+        println("mfs: migrate refused (not an MFS8 volume)");
+        return u64::MAX;
+    }
+    let prev_vol = unsafe { MFS_CUR_VOL };
+    let prev_sectors = unsafe { MFS_CUR_SECTORS };
+    unsafe {
+        MFS_CUR_VOL = vol;
+        MFS_CUR_SECTORS = vol_sectors(mfs_a(), vol);
+        MFS_LEAF = MFS_LOC_EMPTY;
+        MFS_MIGRATE_MODE = true;
+    }
+    if !mfs_load_state() {
+        println("mfs: migrate load FAILED");
+        unsafe {
+            MFS_MIGRATE_MODE = false;
+            MFS_CUR_VOL = prev_vol;
+            MFS_CUR_SECTORS = prev_sectors;
+        }
+        let _ = mfs_load_state();
+        return u64::MAX;
+    }
+    // 遍历全部已分配 ino (hint 是下一个空闲号, 故所有现存 ino 都小于它)。
+    let mut ok = true;
+    let mut ino = 1u32;
+    let hint = unsafe { MFS_INO_HINT };
+    while ino < hint {
+        if let Some(blk) = mfs_ino_block(ino) {
+            if blk != 0 && !mfs_migrate_node(ino, blk) {
+                ok = false;
+                break;
+            }
+        }
+        ino += 1;
+    }
+    // 迁移后的根目录: 公共角色全部权利 + 匿名会话可穿越 (与新建卷一致)。
+    if ok {
+        ok = mfs_grant_add(MFS_ROOT_INO, identity::ROLE_ALL, MFS_R_ALL)
+            && mfs_grant_add(MFS_ROOT_INO, identity::GUEST, MFS_R_TRAVERSE | MFS_R_READ)
+            && mfs_grants_store();
+    }
+    unsafe {
+        MFS_MIGRATE_MODE = false;
+    }
+    let flushed = ok && mfs_bmp_flush();
+    unsafe {
+        MFS_CUR_VOL = prev_vol;
+        MFS_CUR_SECTORS = prev_sectors;
+    }
+    if !flushed || !mfs_load_state() {
+        println("mfs: migrate commit/reload FAILED");
+        return u64::MAX;
+    }
+    1
+}
+
+/// 旧修订卷挂载失败后的降级服务循环: 只处理 `mfs.migrate`, 其它请求一律失败。
+///
+/// 返回 true 表示迁移成功且内存态已可用 (调用方继续正常启动); false 表示放弃。
+fn mfs_serve_migrate_only(main_vol: u64) -> bool {
+    let mut msg = Message {
+        from: 0,
+        to: 0,
+        tag: 0,
+        payload: [0; PAYLOAD_LEN],
+    };
+    loop {
+        sys_recv_msg(&mut msg as *mut Message as *mut u8);
+        if vfs::tag_body(msg.tag) == vfs::MFS_MIGRATE_TAG {
+            let mut vol_num = read_u64(msg.payload.as_ptr());
+            if vol_num == 0 {
+                vol_num = main_vol;
+            }
+            let r = mfs_migrate_volume(vol_num);
+            sys_reply(r);
+            if r == 1 {
+                println("mfs: migrated to MFS9 (identity model)");
+                return true;
+            }
+        } else {
+            sys_reply(u64::MAX);
+        }
     }
 }
 
@@ -4891,8 +5437,17 @@ pub fn run() {
         return;
     }
     if !mfs_mount_or_format() {
-        println("mfs: mount/format FAILED");
-        return;
+        // 旧修订 (MFS8) 不自动改写: 进入「只服务 migrate」的降级循环, 让用户显式迁移。
+        let (state, magic) = mfs_sb_magic_state(unsafe { MFS_VOL });
+        if state == MFS_MAGIC_FAMILY_MISMATCH && magic == MFS_MAGIC_SUPER_V8 {
+            if !mfs_serve_migrate_only(unsafe { MFS_VOL }) {
+                println("mfs: mount/format FAILED");
+                return;
+            }
+        } else {
+            println("mfs: mount/format FAILED");
+            return;
+        }
     }
     print("mfs-dbg: vol=");
     print_u64(unsafe { MFS_VOL });
@@ -4928,9 +5483,9 @@ pub fn run() {
         sys_recv_msg(&mut msg as *mut Message as *mut u8);
         // 请求间隙无在建 COW, 是唯一安全的回收时机: 空闲块偏少就先整理一次。
         mfs_maybe_gc();
-        // 04b: 发起者身份一律由服务侧按 `msg.from` (内核在 IPC 层保证) 查表得出,
-        // 请求消息里**不携带** uid/gid —— 消息里的数字可伪造, 域号不可。
-        let cred = mfs_cred_of(msg.from);
+        // 身份一律由服务侧按 `msg.from` (内核在 IPC 层保证) 查主体集 —— 请求消息里
+        // **不携带**身份, 消息里的数字可伪造, 域号不可。
+        let ps = mfs_principals_of(msg.from);
         let tag = vfs::tag_body(msg.tag);
         // 卷编码 (tag 高位, M1b) 决定路径类请求落在哪个卷; fd 类请求的卷由 fd 自己
         // 绑定 (fd 是这些请求 payload 的首字段), 先探一次 fd, 使两类请求都对。
@@ -4960,29 +5515,46 @@ pub fn run() {
                     .unwrap_or(PAYLOAD_LEN);
                 let path = unsafe { core::str::from_utf8_unchecked(&msg.payload[..len]) };
                 let fd = match mfs_normalize(path, &mut canon) {
-                    Some(n) => match mfs_resolve(&canon[..n]).and_then(mfs_ino_block) {
-                        Some(blk) if blk != 0 => {
-                            let a = mfs_a();
-                            if !mfs_read_blk(blk, a) {
-                                mfs_err(MFS_EIO)
-                            } else {
-                                let is_dir = mfs_ok(a, MFS_MAGIC_DIR);
-                                // 04b: 打开时判一次 (Unix 语义), 结果随 fd 快照。
-                                // 文件需 R; 目录需 R+X (读条目列表 + 穿越)。
-                                let want = if is_dir {
-                                    MFS_ACC_R | MFS_ACC_X
-                                } else {
-                                    MFS_ACC_R
-                                };
-                                if !mfs_check_access(a, is_dir, cred, want) {
+                    Some(n) => match mfs_resolve(&canon[..n]) {
+                        Some(ino) => match mfs_ino_block(ino) {
+                            Some(blk) if blk != 0 => {
+                                if !mfs_check_traverse(&canon[..n], &ps) {
                                     mfs_err(MFS_EACCES)
                                 } else {
-                                    let perm = mfs_effective_perm(a, is_dir, cred);
-                                    mfs_fd_alloc(&canon[..n], is_dir, msg.from, cred, perm)
+                                    let a = mfs_a();
+                                    if !mfs_read_blk(blk, a) {
+                                        mfs_err(MFS_EIO)
+                                    } else {
+                                        let is_dir = mfs_ok(a, MFS_MAGIC_DIR);
+                                        // 打开时判一次 (Unix 语义), 结果随 fd 快照。
+                                        // 文件需 READ; 目录需 READ + TRAVERSE。
+                                        let want = if is_dir {
+                                            MFS_R_READ | MFS_R_TRAVERSE
+                                        } else {
+                                            MFS_R_READ
+                                        };
+                                        if !mfs_check_access(a, is_dir, ino, &ps, want) {
+                                            if mfs_effective_rights(a, is_dir, ino, &ps) == 0 {
+                                                mfs_err(MFS_EPERM)
+                                            } else {
+                                                mfs_err(MFS_EACCES)
+                                            }
+                                        } else {
+                                            let rights = mfs_effective_rights(a, is_dir, ino, &ps);
+                                            mfs_fd_alloc(
+                                                &canon[..n],
+                                                is_dir,
+                                                msg.from,
+                                                ps[0],
+                                                rights,
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        _ => mfs_err(MFS_ENOENT),
+                            _ => mfs_err(MFS_ENOENT),
+                        },
+                        None => mfs_err(MFS_ENOENT),
                     },
                     None => mfs_err(MFS_EINVAL),
                 };
@@ -4994,7 +5566,7 @@ pub fn run() {
                 };
                 let n = match mfs_fd_owned(req.fd, msg.from) {
                     Ok(fd) if !fd.is_dir => {
-                        if fd.perm & MFS_ACC_R == 0 {
+                        if fd.rights & MFS_R_READ == 0 {
                             mfs_err(MFS_EACCES)
                         } else {
                             let p = &fd.path[..fd.path_len as usize];
@@ -5017,7 +5589,7 @@ pub fn run() {
                 };
                 let n = match mfs_fd_owned(req.fd, msg.from) {
                     Ok(fd) if !fd.is_dir => {
-                        if fd.perm & MFS_ACC_W == 0 {
+                        if fd.rights & MFS_R_WRITE == 0 {
                             mfs_err(MFS_EACCES)
                         } else {
                             // 复制路径 (解析会复用 canon/缓冲, 避免借用冲突)。
@@ -5043,7 +5615,9 @@ pub fn run() {
                 };
                 let n = match mfs_fd_owned(req.fd, msg.from) {
                     Ok(fd) if fd.is_dir => {
-                        if fd.perm & (MFS_ACC_R | MFS_ACC_X) != (MFS_ACC_R | MFS_ACC_X) {
+                        if fd.rights & (MFS_R_READ | MFS_R_TRAVERSE)
+                            != (MFS_R_READ | MFS_R_TRAVERSE)
+                        {
                             mfs_err(MFS_EACCES)
                         } else {
                             let mut p = [0u8; TMP_PATH_MAX];
@@ -5074,7 +5648,7 @@ pub fn run() {
                     .unwrap_or(PAYLOAD_LEN);
                 let path = unsafe { core::str::from_utf8_unchecked(&msg.payload[..len]) };
                 // 创建者域 id 作为 owner 记进元数据 (fire-and-forget 诊断用)。
-                let fd = mfs_create(path, is_dir, msg.from, cred);
+                let fd = mfs_create(path, is_dir, msg.from, &ps);
                 sys_reply(fd);
             }
             vfs::VFS_UNLINK_TAG | vfs::VFS_RMDIR_TAG => {
@@ -5085,7 +5659,7 @@ pub fn run() {
                     .position(|&b| b == 0)
                     .unwrap_or(PAYLOAD_LEN);
                 let path = unsafe { core::str::from_utf8_unchecked(&msg.payload[..len]) };
-                sys_reply(mfs_remove(path, want_dir, cred));
+                sys_reply(mfs_remove(path, want_dir, &ps));
             }
             vfs::VFS_TRUNCATE_TAG => {
                 let req: vfs::TruncateReq = unsafe {
@@ -5093,7 +5667,7 @@ pub fn run() {
                 };
                 let n = match mfs_fd_owned(req.fd, msg.from) {
                     Ok(fd) if !fd.is_dir => {
-                        if fd.perm & MFS_ACC_W == 0 {
+                        if fd.rights & MFS_R_WRITE == 0 {
                             mfs_err(MFS_EACCES)
                         } else {
                             let mut p = [0u8; TMP_PATH_MAX];
@@ -5112,44 +5686,48 @@ pub fn run() {
             }
             vfs::VFS_RENAME_TAG => {
                 sys_reply(with_two_paths(msg.payload.as_ptr(), |a, b| {
-                    mfs_rename(a, b, cred)
+                    mfs_rename(a, b, &ps)
                 }));
             }
             vfs::VFS_LINK_TAG => {
                 sys_reply(with_two_paths(msg.payload.as_ptr(), |a, b| {
-                    mfs_link(a, b, cred)
+                    mfs_link(a, b, &ps)
                 }));
             }
             // 软链接 (M5c): 两条路径 = (目标, 链接自身)。目标的**原样**存储, 故只有
             // 链接自身的路径经挂载层路由 (见 `vfs::symlink_into`)。
             vfs::VFS_SYMLINK_TAG => {
-                let owner = msg.from as u16;
                 sys_reply(with_two_paths(msg.payload.as_ptr(), |t, l| {
-                    mfs_symlink(t, l, owner, cred)
+                    mfs_symlink(t, l, &ps)
                 }));
             }
-            vfs::VFS_CHMOD_TAG => {
-                let req: vfs::PathReq = unsafe {
-                    core::ptr::read_unaligned(msg.payload.as_ptr() as *const vfs::PathReq)
+            // 身份模型: 显式授权 / 撤销 / 审计 (取代 chmod / chown)。
+            vfs::MFS_GRANT_TAG => {
+                let req: vfs::GrantReq = unsafe {
+                    core::ptr::read_unaligned(msg.payload.as_ptr() as *const vfs::GrantReq)
                 };
                 let path = unsafe { core::str::from_utf8_unchecked(page_path(req.buf)) };
-                sys_reply(mfs_chmod(path, req.aux as u16, cred));
+                sys_reply(mfs_grant(path, req.principal, req.rights, &ps));
             }
-            // 改属主 / 属组 (04b): 路径与 `PathReq` 同款; `aux` = `uid << 16 | gid`。
-            vfs::MFS_CHOWN_TAG => {
-                let req: vfs::PathReq = unsafe {
-                    core::ptr::read_unaligned(msg.payload.as_ptr() as *const vfs::PathReq)
+            vfs::MFS_REVOKE_TAG => {
+                let req: vfs::GrantReq = unsafe {
+                    core::ptr::read_unaligned(msg.payload.as_ptr() as *const vfs::GrantReq)
                 };
                 let path = unsafe { core::str::from_utf8_unchecked(page_path(req.buf)) };
-                let uid = (req.aux >> 16) as u16;
-                let gid = (req.aux & 0xFFFF) as u16;
-                sys_reply(mfs_chown(path, uid, gid, cred));
+                sys_reply(mfs_revoke(path, req.principal, &ps));
+            }
+            vfs::MFS_GRANTS_TAG => {
+                let req: vfs::GrantReq = unsafe {
+                    core::ptr::read_unaligned(msg.payload.as_ptr() as *const vfs::GrantReq)
+                };
+                let path = unsafe { core::str::from_utf8_unchecked(page_path(req.buf)) };
+                sys_reply(mfs_grants_list(path, req.buf as *mut u8, &ps));
             }
             vfs::VFS_STAT_TAG => {
                 let (buf, path) = parse_path_req(msg.payload.as_ptr());
                 let n = match mfs_normalize(path, &mut canon) {
                     Some(nn) => match mfs_resolve(&canon[..nn]) {
-                        Some(ino) if mfs_check_traverse(&canon[..nn], cred) => {
+                        Some(ino) if mfs_check_traverse(&canon[..nn], &ps) => {
                             let blk = mfs_ino_block(ino).unwrap_or_default();
                             mfs_stat_into(blk, buf)
                         }
@@ -5164,7 +5742,7 @@ pub fn run() {
             vfs::VFS_READLINK_TAG => {
                 let (buf, path) = parse_path_req(msg.payload.as_ptr());
                 let n = match mfs_normalize(path, &mut canon) {
-                    Some(nn) if mfs_check_traverse(&canon[..nn], cred) => {
+                    Some(nn) if mfs_check_traverse(&canon[..nn], &ps) => {
                         mfs_readlink(&canon[..nn], buf)
                     }
                     Some(_) => mfs_err(MFS_EACCES),
@@ -5177,7 +5755,7 @@ pub fn run() {
                 let (buf, path) = parse_path_req(msg.payload.as_ptr());
                 let n = match mfs_normalize(path, &mut canon) {
                     Some(nn) => match mfs_resolve_no_follow(&canon[..nn]) {
-                        Some(ino) if mfs_check_traverse(&canon[..nn], cred) => {
+                        Some(ino) if mfs_check_traverse(&canon[..nn], &ps) => {
                             mfs_stat_into(mfs_ino_block(ino).unwrap_or_default(), buf)
                         }
                         Some(_) => mfs_err(MFS_EACCES),
@@ -5208,6 +5786,7 @@ pub fn run() {
                         itab: unsafe { MFS_ITAB },
                         ino_hint: unsafe { MFS_INO_HINT },
                         alloc_next: unsafe { MFS_ALLOC_NEXT },
+                        grant_root: unsafe { MFS_GRANT_ROOT },
                     },
                 );
                 unsafe {
@@ -5230,6 +5809,7 @@ pub fn run() {
                     write_u32(unsafe { dst.add(8) }, s.itab);
                     write_u32(unsafe { dst.add(12) }, s.ino_hint);
                     write_u32(unsafe { dst.add(16) }, s.alloc_next);
+                    write_u32(unsafe { dst.add(20) }, s.grant_root);
                 }
                 sys_reply((n * vfs::SNAP_REC_LEN) as u64);
             }
@@ -5242,9 +5822,11 @@ pub fn run() {
                         MFS_INO_HINT = s.ino_hint;
                         MFS_ALLOC_NEXT = s.alloc_next;
                         MFS_GEN = s.gen;
+                        MFS_GRANT_ROOT = s.grant_root;
                     }
-                    // 索引镜像必须跟着换成快照那一版, 否则 ino 会翻译到回滚后的对象上。
-                    if !mfs_itab_reload() {
+                    // 索引镜像 / 授权表必须跟着换成快照那一版, 否则 ino 会翻译到回滚后的
+                    // 对象上, 授权也会读到回滚后的表。
+                    if !mfs_itab_reload() || !mfs_grants_load() {
                         u64::MAX
                     } else if mfs_bmp_flush() {
                         1
@@ -5255,6 +5837,14 @@ pub fn run() {
                     u64::MAX
                 };
                 sys_reply(r);
+            }
+            // 显式迁移 (身份模型): payload = 卷号 (u64, 0 = 主卷)。
+            vfs::MFS_MIGRATE_TAG => {
+                let mut vol_num = read_u64(msg.payload.as_ptr());
+                if vol_num == 0 {
+                    vol_num = unsafe { MFS_VOL };
+                }
+                sys_reply(mfs_migrate_volume(vol_num));
             }
             vfs::MFS_GC_TAG => {
                 let freed = mfs_gc();
@@ -5379,9 +5969,9 @@ fn mfs_stat_into(block: u32, buf: u64) -> u64 {
         size,
         is_dir: u32::from(is_dir),
         mode: mfs_get_mode(a, is_dir),
-        owner: mfs_get_owner(a, is_dir),
-        uid: mfs_get_uid(a, is_dir),
-        gid: mfs_get_gid(a, is_dir),
+        _pad: 0,
+        owner: mfs_get_principal(a, is_dir),
+        rights: mfs_get_rights(a, is_dir),
         nlink: mfs_get_nlink(a, is_dir),
         mtime: mfs_get_mtime(a, is_dir),
         ctime: mfs_get_ctime(a, is_dir),
@@ -5395,14 +5985,18 @@ fn mfs_stat_into(block: u32, buf: u64) -> u64 {
 
 /// 创建文件 (`is_dir=false`) 或目录 (`is_dir=true`)。成功返回 fd。
 ///
-/// `owner` = 发起请求的域 id (记进元数据供 `ls -l` 诊断, 同时绑定到新建 fd 的归属);
-/// `cred` = 发起者身份, 决定访问判定与新节点的 uid/gid。
-fn mfs_create(path: &str, is_dir: bool, owner: u64, cred: Cred) -> u64 {
+/// `owner` = 发起请求的域 id (fd 归属, 不是身份); `ps` = 发起者主体集, 新节点的
+/// 属主取主主体, 权利取默认值 (目录 / 文件各一套)。
+fn mfs_create(path: &str, is_dir: bool, owner: u64, ps: &[u64; 4]) -> u64 {
     let mut canon = [0u8; TMP_PATH_MAX];
     let n = match mfs_normalize(path, &mut canon) {
         Some(n) => n,
         None => return u64::MAX,
     };
+    // 逐级穿越 (父目录链)。
+    if !mfs_check_traverse(&canon[..n], ps) {
+        return mfs_err(MFS_EACCES);
+    }
     // 已存在: 文件直接打开; 目录按类型匹配 (creat 遇目录 / mkdir 遇任何已有项都失败)。
     if let Some(x) = mfs_resolve(&canon[..n]) {
         if is_dir {
@@ -5415,12 +6009,12 @@ fn mfs_create(path: &str, is_dir: bool, owner: u64, cred: Cred) -> u64 {
         if mfs_is_dir(blk) {
             return mfs_err(MFS_EISDIR);
         }
-        // `creat` 对已存在文件 = 打开待写: 需文件可写 (root 直通)。
-        if !mfs_read_blk(blk, mfs_a()) || !mfs_check_access(mfs_a(), false, cred, MFS_ACC_W) {
+        // `creat` 对已存在文件 = 打开待写: 需文件 WRITE。
+        if !mfs_read_blk(blk, mfs_a()) || !mfs_check_access(mfs_a(), false, x, ps, MFS_R_WRITE) {
             return mfs_err(MFS_EACCES);
         }
-        let perm = mfs_effective_perm(mfs_a(), false, cred);
-        return mfs_fd_alloc(&canon[..n], false, owner, cred, perm);
+        let rights = mfs_effective_rights(mfs_a(), false, x, ps);
+        return mfs_fd_alloc(&canon[..n], false, owner, ps[0], rights);
     }
     // 父目录路径与末分量。
     let mut split = n;
@@ -5436,8 +6030,8 @@ fn mfs_create(path: &str, is_dir: bool, owner: u64, cred: Cred) -> u64 {
         Some(x) => x,
         None => return mfs_err(MFS_ENOENT),
     };
-    // 04b: 在父目录内创建需父目录 W+X (root 直通)。
-    if !mfs_check_dir_ino(parent_ino, cred, MFS_ACC_W | MFS_ACC_X) {
+    // 在父目录内创建需父目录 CREATE + WRITE。
+    if !mfs_check_dir_ino(parent_ino, ps, MFS_R_CREATE | MFS_R_WRITE) {
         return mfs_err(MFS_EACCES);
     }
     // 名称查重 (也顺带校验父目录可解析)。
@@ -5447,7 +6041,11 @@ fn mfs_create(path: &str, is_dir: bool, owner: u64, cred: Cred) -> u64 {
     // 新建空节点 (用 C, 避免覆盖 A 中的父目录)。
     let c = mfs_c();
     zero_bytes(c, MFS_BLOCK);
-    let mode = if is_dir { MFS_MODE_DIR } else { MFS_MODE_FILE };
+    let rights = if is_dir {
+        MFS_RIGHTS_DIR
+    } else {
+        MFS_RIGHTS_FILE
+    };
     let ftype = if is_dir {
         MFS_FTYPE_DIR
     } else {
@@ -5459,7 +6057,7 @@ fn mfs_create(path: &str, is_dir: bool, owner: u64, cred: Cred) -> u64 {
         mfs_file_set_size(c, 0);
         mfs_file_set_nblocks(c, 0);
     }
-    mfs_init_meta(c, is_dir, ftype, owner as u16, cred, mode);
+    mfs_init_meta(c, is_dir, ftype, ps[0], rights);
     let magic = if is_dir {
         MFS_MAGIC_DIR
     } else {
@@ -5482,13 +6080,8 @@ fn mfs_create(path: &str, is_dir: bool, owner: u64, cred: Cred) -> u64 {
     if is_dir {
         1
     } else {
-        // 创建者即属主: 有效权限 = 属主三位 (root 全放行)。
-        let perm = if cred.uid == MFS_UID_ROOT {
-            0o7
-        } else {
-            ((mode >> 6) & 0o7) as u8
-        };
-        mfs_fd_alloc(&canon[..n], false, owner, cred, perm)
+        // 创建者即属主: 有效权利就是刚写入的默认权利。
+        mfs_fd_alloc(&canon[..n], false, owner, ps[0], rights)
     }
 }
 
@@ -5504,7 +6097,7 @@ fn mfs_create(path: &str, is_dir: bool, owner: u64, cred: Cred) -> u64 {
 ///
 /// 软链接节点沿用文件布局 (目标内联在 payload 里, 不占数据块), 故元数据用
 /// `is_dir = false` 读写; 它不参与硬链接, `nlink` 恒为 1。
-fn mfs_symlink(target: &str, linkpath: &str, owner: u16, cred: Cred) -> u64 {
+fn mfs_symlink(target: &str, linkpath: &str, ps: &[u64; 4]) -> u64 {
     let tb = target.as_bytes();
     if tb.is_empty() || tb.len() > MFS_LINK_MAX {
         return mfs_err(MFS_EINVAL);
@@ -5529,6 +6122,9 @@ fn mfs_symlink(target: &str, linkpath: &str, owner: u16, cred: Cred) -> u64 {
     if n == 1 {
         return u64::MAX; // 不能把根变成软链接
     }
+    if !mfs_check_traverse(&canon[..n], ps) {
+        return mfs_err(MFS_EACCES);
+    }
     // 已存在同名的任何条目都拒绝 (不覆盖) —— 含既有软链接 (含悬空的)。
     if mfs_resolve_no_follow(&canon[..n]).is_some() {
         return u64::MAX;
@@ -5546,8 +6142,8 @@ fn mfs_symlink(target: &str, linkpath: &str, owner: u16, cred: Cred) -> u64 {
         Some(x) => x,
         None => return mfs_err(MFS_ENOENT),
     };
-    // 04b: 建链接需链接自身父目录 W+X (root 直通); 目标路径不判。
-    if !mfs_check_dir_ino(parent_ino, cred, MFS_ACC_W | MFS_ACC_X) {
+    // 建链接需链接自身父目录 CREATE + WRITE; 目标路径不判。
+    if !mfs_check_dir_ino(parent_ino, ps, MFS_R_CREATE | MFS_R_WRITE) {
         return mfs_err(MFS_EACCES);
     }
     if mfs_dir_lookup(parent_ino, comp).is_some() {
@@ -5561,7 +6157,7 @@ fn mfs_symlink(target: &str, linkpath: &str, owner: u16, cred: Cred) -> u64 {
     unsafe {
         core::ptr::copy_nonoverlapping(tb.as_ptr(), mfs_atm(c, MFS_LINK_TARGET_OFF), tb.len());
     }
-    mfs_init_meta(c, false, MFS_FTYPE_LINK, owner, cred, MFS_MODE_LINK);
+    mfs_init_meta(c, false, MFS_FTYPE_LINK, ps[0], MFS_RIGHTS_LINK);
     let obj = match mfs_commit(c, MFS_MAGIC_LINK) {
         Some(b) => b,
         None => return u64::MAX,
@@ -5581,7 +6177,7 @@ fn mfs_symlink(target: &str, linkpath: &str, owner: u16, cred: Cred) -> u64 {
 /// 目录不允许硬链接 (会形成环)。有了 inode 表, 两个名字共享同一个 ino, 之后从任一个
 /// 名字改写文件, 另一个名字都会看到新内容 —— 这正是 inode 间接层的核心收益:
 /// 改对象只动它自己的表槽, 与"有多少个名字引用它"无关。
-fn mfs_link(src: &str, dst: &str, cred: Cred) -> u64 {
+fn mfs_link(src: &str, dst: &str, ps: &[u64; 4]) -> u64 {
     let mut sc = [0u8; TMP_PATH_MAX];
     let mut dc = [0u8; TMP_PATH_MAX];
     let sn = match mfs_normalize(src, &mut sc) {
@@ -5595,6 +6191,9 @@ fn mfs_link(src: &str, dst: &str, cred: Cred) -> u64 {
     if sn == 1 || dn == 1 {
         return u64::MAX;
     }
+    if !mfs_check_traverse(&sc[..sn], ps) || !mfs_check_traverse(&dc[..dn], ps) {
+        return mfs_err(MFS_EACCES);
+    }
     let s_ino = match mfs_resolve(&sc[..sn]) {
         Some(x) => x,
         None => return u64::MAX,
@@ -5606,15 +6205,9 @@ fn mfs_link(src: &str, dst: &str, cred: Cred) -> u64 {
     if mfs_is_dir(sblk) {
         return u64::MAX; // 目录不能硬链接
     }
-    // 04b: 受保护硬链接 —— 无源写权限时, 仅当 uid 相同或 uid 0 才允许。
-    if cred.uid != MFS_UID_ROOT {
-        let a = mfs_a();
-        if mfs_read_blk(sblk, a) {
-            let s_uid = mfs_get_uid(a, false);
-            if cred.uid != s_uid && !mfs_check_access(a, false, cred, MFS_ACC_W) {
-                return mfs_err(MFS_EPERM);
-            }
-        }
+    // 受保护硬链接: 源文件须可写 (属主默认具备; 其它主体必须被显式授权)。
+    if !mfs_read_blk(sblk, mfs_a()) || !mfs_check_access(mfs_a(), false, s_ino, ps, MFS_R_WRITE) {
+        return mfs_err(MFS_EPERM);
     }
     // 目标必须不存在 (不覆盖)。
     if mfs_resolve(&dc[..dn]).is_some() {
@@ -5633,8 +6226,8 @@ fn mfs_link(src: &str, dst: &str, cred: Cred) -> u64 {
         Some(x) => x,
         None => return mfs_err(MFS_ENOENT),
     };
-    // 04b: 目标父目录 W+X (root 直通)。
-    if !mfs_check_dir_ino(dparent_ino, cred, MFS_ACC_W | MFS_ACC_X) {
+    // 目标父目录 CREATE + WRITE。
+    if !mfs_check_dir_ino(dparent_ino, ps, MFS_R_CREATE | MFS_R_WRITE) {
         return mfs_err(MFS_EACCES);
     }
     // 先建新名字再抬链接数: 反过来会留一段「计数已加但名字还不存在」的窗口, 崩溃后
@@ -5663,7 +6256,7 @@ fn mfs_link(src: &str, dst: &str, cred: Cred) -> u64 {
 ///
 /// 文件是「摘名字」而不是「删对象」: 链接数减到 0 才释放它的 ino, 否则只是少了一个
 /// 名字 (块交给 GC 按可达性回收)。
-fn mfs_remove(path: &str, want_dir: bool, cred: Cred) -> u64 {
+fn mfs_remove(path: &str, want_dir: bool, ps: &[u64; 4]) -> u64 {
     let mut canon = [0u8; TMP_PATH_MAX];
     let n = match mfs_normalize(path, &mut canon) {
         Some(n) => n,
@@ -5672,7 +6265,10 @@ fn mfs_remove(path: &str, want_dir: bool, cred: Cred) -> u64 {
     if n == 1 {
         return u64::MAX; // 不允许删除根
     }
-    // 04b: 父目录 W+X (root 直通)。先把 sticky / 属主取出 (A 缓冲随后会被别名复用)。
+    if !mfs_check_traverse(&canon[..n], ps) {
+        return mfs_err(MFS_EACCES);
+    }
+    // 父目录 WRITE (改目录项本身)。
     let mut split = n;
     while split > 1 && canon[split - 1] != b'/' {
         split -= 1;
@@ -5682,15 +6278,18 @@ fn mfs_remove(path: &str, want_dir: bool, cred: Cred) -> u64 {
         Some(x) => x,
         None => return mfs_err(MFS_ENOENT),
     };
-    if !mfs_check_dir_ino(parent_ino, cred, MFS_ACC_W | MFS_ACC_X) {
+    if !mfs_check_dir_ino(parent_ino, ps, MFS_R_WRITE) {
         return mfs_err(MFS_EACCES);
     }
-    let dir_sticky = mfs_get_mode(mfs_a(), true) & 0o1000 != 0;
-    let dir_uid = mfs_get_uid(mfs_a(), true);
     let ino = match mfs_resolve_no_follow(&canon[..n]) {
         Some(x) => x,
         None => return mfs_err(MFS_ENOENT),
     };
+    // 删除权限: 节点 DELETE, 或父目录 ADMIN (无 sticky 特例)。
+    let nblk = mfs_ino_block(ino).unwrap_or_default();
+    if !mfs_can_delete(ino, nblk, parent_ino, ps) {
+        return mfs_err(MFS_EACCES);
+    }
     // 刚解析完, `MFS_LEAF` 就是指向它的那条条目 (可能在扩展块里)。
     // 用**不跟随**的解析: `rm`/`rmdir` 删的是条目本身 —— `rm link` 摘掉的是软链接,
     // 绝不能跟着目标去删目标文件。
@@ -5703,18 +6302,6 @@ fn mfs_remove(path: &str, want_dir: bool, cred: Cred) -> u64 {
     }
     let typ = mfs_ent_type(mfs_c(), loc.off);
     let is_dir = typ == MFS_TYPE_DIR;
-    // 04b: sticky 目录里删除他人节点, 仅「节点属主 / 目录属主 / uid 0」可做。
-    if dir_sticky && cred.uid != MFS_UID_ROOT {
-        let nblk = mfs_ino_block(ino).unwrap_or_default();
-        let n_uid = if nblk != 0 && mfs_read_blk(nblk, mfs_s()) {
-            mfs_get_uid(mfs_s(), is_dir)
-        } else {
-            MFS_UID_ROOT
-        };
-        if cred.uid != dir_uid && cred.uid != n_uid {
-            return mfs_err(MFS_EACCES);
-        }
-    }
     if want_dir != is_dir {
         return if is_dir {
             mfs_err(MFS_EISDIR)

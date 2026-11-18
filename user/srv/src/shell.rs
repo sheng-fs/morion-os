@@ -1,4 +1,5 @@
 use crate::common::*;
+use morion::identity;
 use morion::syscall::*;
 use morion::{syscall, vfs};
 
@@ -372,14 +373,16 @@ const COMMANDS: &[&str] = &[
     "rm",
     "mv",
     "ln",
-    "chmod",
-    "chown",
+    "grant",
+    "revoke",
+    "grants",
     "truncate",
     "stat",
     "lstat",
     "readlink",
     "mkfs.mfs",
     "mfs.primary",
+    "mfs.migrate",
     "mfs.snap",
     "mfs.snaps",
     "mfs.rollback",
@@ -506,6 +509,9 @@ pub fn run() {
     st.session = session_of(&start);
     st.session.cwd[0] = b'/';
     st.session.cwd_len = 1;
+    // 启动会话是 root (安装/维护模式): 把本域主体同步成 root, 否则 MFS 会按 init
+    // 绑定的 user:1000 判定, 与 shell 自己显示的会话不符。
+    let _ = bind_session_identity(start.uid, start.gid);
     st.sync_session_env();
 
     // G4: **输入完全在用户态** —— 内核只把按键字节搬进队列, 行编辑/回显由
@@ -603,16 +609,18 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             println("  mv <src> <dst> rename / move (same filesystem)");
             println("  ln <src> <dst> hard link an existing file (same filesystem)");
             println("  ln -s <target> <name>  symbolic link (target kept verbatim; MFS only)");
-            println("  chmod <mode> <path>  set permission bits (octal; enforced since 04b)");
-            println("  chown <uid>:<gid> <path>  change owner/group (MFS; uid 0 only)");
+            println("  grant <path> <principal> <rights>  grant rights to a principal (MFS)");
+            println("  revoke <path> <principal>  revoke a principal's grant (MFS)");
+            println("  grants <path>  list grants on a node (MFS)");
             println("  truncate <file> <size>  resize a file (sparse on grow)");
-            println("  stat <path>    show metadata (mode / owner / links / times)");
+            println("  stat <path>    show metadata (owner / rights / links / times)");
             println("  lstat <path>   like stat but on the link itself (no follow)");
             println("  readlink <link>  print a symbolic link's target (no follow)");
             println(
                 "  mkfs.mfs <vol> [--force]  create a MorionFS filesystem on a volume (ERASES it)",
             );
             println("  mfs.primary <vol>   mark a MorionFS volume primary (keeps data)");
+            println("  mfs.migrate [vol]   migrate an MFS8 volume to MFS9 identity model");
             println("  mfs.snap       take a MorionFS snapshot (COW root + generation)");
             println("  mfs.snaps      list MorionFS snapshots (index / generation)");
             println("  mfs.rollback <index>  roll the mounted MorionFS back to a snapshot");
@@ -674,14 +682,16 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
         "rm" => shell_rm(st, arg),
         "mv" => shell_mv(st, arg),
         "ln" => shell_ln(st, arg),
-        "chmod" => shell_chmod(st, arg),
-        "chown" => shell_chown(st, arg),
+        "grant" => shell_grant(st, arg),
+        "revoke" => shell_revoke(st, arg),
+        "grants" => shell_grants(st, arg),
         "truncate" => shell_truncate(st, arg),
         "stat" => shell_stat(st, arg, false),
         "lstat" => shell_stat(st, arg, true),
         "readlink" => shell_readlink(st, arg),
         "mkfs.mfs" => shell_mkfs(arg),
         "mfs.primary" => shell_mfs_primary(arg),
+        "mfs.migrate" => shell_mfs_migrate(arg),
         "mfs.snap" => shell_mfs_snap(arg),
         "mfs.snaps" => shell_mfs_snaps(arg),
         "mfs.rollback" => shell_mfs_rollback(arg),
@@ -1416,13 +1426,6 @@ fn fs_exists(path: &str) -> bool {
     }
 }
 
-/// 设置权限位与属主 (MFS; 只有 uid 0 能改属主)。成功返回 true。
-fn fs_set_mode_owner(path: &str, mode: u32, uid: u16, gid: u16) -> bool {
-    let m = vfs::chmod_into(path, mode, vfs::SHELL_RESULT_BUF);
-    let o = vfs::chown_into(path, uid, gid, vfs::SHELL_RESULT_BUF);
-    m == 1 && o == 1
-}
-
 /// 去掉行尾 / 行首的 ASCII 空白。
 fn trim_ascii(mut b: &[u8]) -> &[u8] {
     while let Some((&c, rest)) = b.split_first() {
@@ -1748,7 +1751,7 @@ fn shadow_update(name: &str, salt: u64, hash: u64) -> bool {
         let k = push_shadow_line(&mut out[o..], name, salt, hash);
         o += k;
     }
-    fs_write_file(ACCT_SHADOW, &out[..o]) && fs_set_mode_owner(ACCT_SHADOW, 0o600, 0, 0)
+    fs_write_file(ACCT_SHADOW, &out[..o])
 }
 
 /// 启动时准备账户数据库: 把 tmpfs 挂到 `/etc`, 首次使用时生成 root / user。
@@ -1799,8 +1802,8 @@ fn shell_setup_accounts(announce: bool) -> bool {
             println("login: created default accounts root (uid 0) and user (uid 1000)");
         }
     }
-    let _ = fs_set_mode_owner(ACCT_PASSWD, 0o644, 0, 0);
-    let _ = fs_set_mode_owner(ACCT_SHADOW, 0o600, 0, 0);
+    // 账户库在 tmpfs 上 (无持久卷): 没有 MFS 授权表可用, 访问控制由 shell 的会话
+    // 检查承担 (`cat /etc/shadow` 只允许 root 会话)。
     // 家目录约定 `/home/<user>`: 不存在就建一个, 让登录后真的能切过去。
     ensure_home_dir("/home");
     ensure_home_dir("/home/root");
@@ -1862,6 +1865,20 @@ fn snapshot_session(st: &ShellState) -> Session {
     s.cwd[..n].copy_from_slice(&st.cwd[..n]);
     s.cwd_len = n as u8;
     s
+}
+
+/// 把本域的主体集绑定为 `user:<uid>` + 公共角色 + `role:<gid>`。
+///
+/// 门禁是 `Capability::Identity`; 当前 shell 兼作登录代理, 只有它能在会话切换时改
+/// 自己的主体集。认证服务 (`auth`) 落地后这一步会移到那边。
+fn bind_session_identity(uid: u16, gid: u16) -> bool {
+    let set = [
+        identity::user(uid as u64),
+        identity::ROLE_ALL,
+        identity::role(gid as u64),
+        0,
+    ];
+    sys_principal_bind(syscall::domain_id(), &set) == 1
 }
 
 /// 进入 `a` 对应的会话 (可选压栈), 设置 USER/HOME 并切家目录。
@@ -1977,6 +1994,10 @@ fn shell_login(st: &mut ShellState, arg: &str) {
         flush();
         let n = read_secret(&mut pw);
         if verify_password(acct.name(), &pw[..n]) {
+            if !bind_session_identity(acct.uid, acct.gid) {
+                println("login: principal bind failed");
+                return;
+            }
             apply_session(st, &acct, true);
             print("login: welcome, ");
             println(acct.name());
@@ -2116,10 +2137,11 @@ fn shell_su(st: &mut ShellState, arg: &str) {
             println("su: permission denied: only uid 0 may switch users (no password mechanism)");
             return;
         }
-        if !sys_cred_set(acct.uid, acct.gid) {
-            println("su: setuid failed (kernel rejected the change)");
-            return;
-        }
+    }
+    // 认证通过后把本域的主体集换成目标身份 (内核门禁: `Capability::Identity`)。
+    if !bind_session_identity(acct.uid, acct.gid) {
+        println("su: principal bind failed (kernel rejected the change)");
+        return;
     }
     apply_session(st, &acct, true);
     print("su: now ");
@@ -2135,8 +2157,8 @@ fn shell_logout(st: &mut ShellState) {
     let prev = st.stack[st.depth - 1];
     if !fs_exists(ACCT_SHADOW) {
         // 兼容旧语义: 恢复需要内核允许 (非 root 的提权会被拒绝)。
-        if !sys_cred_set(prev.uid, prev.gid) {
-            print("logout: cannot restore previous identity (SYS_CRED is drop-only); staying as ");
+        if !bind_session_identity(prev.uid, prev.gid) {
+            print("logout: cannot restore previous identity (principal bind denied); staying as ");
             println(st.session.name());
             return;
         }
@@ -2156,20 +2178,23 @@ fn shell_logout(st: &mut ShellState) {
     println(uname_s);
 }
 
-/// `whoami` — 打印当前**会话**用户名。
+/// `whoami` — 打印当前**会话**用户名与主体。
 fn shell_whoami(st: &ShellState) {
-    println(st.session.name());
+    print(st.session.name());
+    print("  ");
+    print_principal(identity::user(st.session.uid as u64));
+    println("");
 }
 
-/// `id` — 打印当前**会话** uid / gid 与用户名。
+/// `id` — 打印当前**会话**的主体与角色。
 fn shell_id(st: &ShellState) {
-    print("uid=");
-    print_u64(st.session.uid as u64);
-    print("(");
-    print(st.session.name());
-    print(") gid=");
-    print_u64(st.session.gid as u64);
-    print("(");
+    print("principal=");
+    print_principal(identity::user(st.session.uid as u64));
+    print(" roles=");
+    print_principal(identity::ROLE_ALL);
+    print(",");
+    print_principal(identity::role(st.session.gid as u64));
+    print(" (");
     print(st.session.name());
     print(")");
     println("");
@@ -2311,13 +2336,9 @@ fn shell_ls(st: &ShellState, arg: &str) {
     };
     for de in list {
         if long {
-            print_mode(de.mode, de.is_dir != 0);
-            print(" owner=");
-            print_u64(de.owner as u64);
-            print(" uid=");
-            print_u64(de.uid as u64);
-            print(" gid=");
-            print_u64(de.gid as u64);
+            print_mode(de.mode, de.rights, de.is_dir != 0);
+            print(" ");
+            print_principal(de.owner);
             print(" links=");
             print_u64(de.nlink as u64);
             print(" size=");
@@ -2340,99 +2361,239 @@ fn shell_ls(st: &ShellState, arg: &str) {
     vfs::close(fd);
 }
 
-/// `chmod <mode> <path>` — 修改权限位 (八进制, 低 12 位有效)。
-///
-/// 04b 起权限位**参与访问判定** (见 `mfs_srv` 的 `mfs_check_access`), 不再只是显示。
-fn shell_chmod(st: &ShellState, arg: &str) {
-    let (mode_s, path_s) = match arg.find(' ') {
-        Some(i) => (&arg[..i], arg[i + 1..].trim()),
-        None => {
-            println("chmod: usage: chmod <octal-mode> <path>");
-            return;
-        }
-    };
-    if path_s.is_empty() {
-        println("chmod: usage: chmod <octal-mode> <path>");
-        return;
-    }
-    let mode = match parse_octal(mode_s) {
-        Some(m) => m,
-        None => {
-            print("chmod: bad mode: ");
-            println(mode_s);
+/// `grant <path> <principal> <rights>` — 给主体授予权利 (MFS)。
+fn shell_grant(st: &ShellState, arg: &str) {
+    let mut it = arg.split_whitespace();
+    let path_s = it.next();
+    let principal_s = it.next();
+    let rights_s = it.next();
+    let (path_s, principal_s, rights_s) = match (path_s, principal_s, rights_s) {
+        (Some(a), Some(b), Some(c)) => (a, b, c),
+        _ => {
+            println("grant: usage: grant <path> <principal> <rights>");
+            println("       rights: read,write,traverse,create,delete,exec,admin,inherit");
             return;
         }
     };
     let path = match resolve_in_cwd(st.cwd_str(), path_s) {
         Some(p) => p,
         None => {
-            println("chmod: path too long");
+            println("grant: path too long");
             return;
         }
     };
-    if vfs::chmod_into(path, mode, vfs::SHELL_RESULT_BUF) == 1 {
-        print("chmod: mode=");
-        print_u64(mode as u64);
-        print(" ");
+    let principal = match parse_principal(principal_s) {
+        Some(p) => p,
+        None => {
+            println(
+                "grant: bad principal (user:<n> | role:<n> | service:<n> | system:<n> | guest)",
+            );
+            return;
+        }
+    };
+    let rights = match parse_rights(rights_s) {
+        Some(r) => r,
+        None => {
+            println("grant: bad rights");
+            return;
+        }
+    };
+    if vfs::grant_into(path, principal, rights, vfs::SHELL_RESULT_BUF) == 1 {
+        print("grant: ");
+        print_principal(principal);
+        print(" += ");
+        print_rights(rights);
+        print(" on ");
         println(path);
     } else {
-        print("chmod: failed: ");
+        print("grant: failed (need ADMIN on the node): ");
         println(path);
     }
 }
 
-/// `chown <uid>:<gid> <path>` — 改属主 / 属组 (04b; 仅 MFS, 只有 `uid 0` 能成功)。
-fn shell_chown(st: &ShellState, arg: &str) {
-    let (spec, path_s) = match arg.find(' ') {
-        Some(i) => (&arg[..i], arg[i + 1..].trim()),
-        None => {
-            println("chown: usage: chown <uid>:<gid> <path>");
-            return;
-        }
-    };
-    if path_s.is_empty() {
-        println("chown: usage: chown <uid>:<gid> <path>");
-        return;
-    }
-    let (uid_s, gid_s) = match spec.find(':') {
-        Some(i) => (&spec[..i], &spec[i + 1..]),
-        None => {
-            println("chown: usage: chown <uid>:<gid> <path>");
-            return;
-        }
-    };
-    let uid = match parse_u16_dec(uid_s) {
-        Some(v) => v,
-        None => {
-            println("chown: bad uid");
-            return;
-        }
-    };
-    let gid = match parse_u16_dec(gid_s) {
-        Some(v) => v,
-        None => {
-            println("chown: bad gid");
+/// `revoke <path> <principal>` — 撤销某主体的授权 (MFS)。
+fn shell_revoke(st: &ShellState, arg: &str) {
+    let mut it = arg.split_whitespace();
+    let (path_s, principal_s) = match (it.next(), it.next()) {
+        (Some(a), Some(b)) => (a, b),
+        _ => {
+            println("revoke: usage: revoke <path> <principal>");
             return;
         }
     };
     let path = match resolve_in_cwd(st.cwd_str(), path_s) {
         Some(p) => p,
         None => {
-            println("chown: path too long");
+            println("revoke: path too long");
             return;
         }
     };
-    if vfs::chown_into(path, uid, gid, vfs::SHELL_RESULT_BUF) == 1 {
-        print("chown: ");
-        print(path);
-        print(" -> ");
-        print_u64(uid as u64);
-        print(":");
-        print_u64(gid as u64);
-        println("");
-    } else {
-        print("chown: failed (uid 0 required): ");
+    let principal = match parse_principal(principal_s) {
+        Some(p) => p,
+        None => {
+            println("revoke: bad principal");
+            return;
+        }
+    };
+    if vfs::revoke_into(path, principal, vfs::SHELL_RESULT_BUF) == 1 {
+        print("revoke: ");
+        print_principal(principal);
+        print(" on ");
         println(path);
+    } else {
+        print("revoke: failed: ");
+        println(path);
+    }
+}
+
+/// `grants <path>` — 列出节点的授权条目 (MFS)。
+fn shell_grants(st: &ShellState, arg: &str) {
+    let path_s = arg.trim();
+    if path_s.is_empty() {
+        println("grants: usage: grants <path>");
+        return;
+    }
+    let path = match resolve_in_cwd(st.cwd_str(), path_s) {
+        Some(p) => p,
+        None => {
+            println("grants: path too long");
+            return;
+        }
+    };
+    let n = vfs::grants_into(path, vfs::SHELL_RESULT_BUF);
+    if n == u64::MAX {
+        print("grants: failed: ");
+        println(path);
+        return;
+    }
+    let count = n as usize / core::mem::size_of::<vfs::GrantRec>();
+    let list = unsafe {
+        core::slice::from_raw_parts(vfs::SHELL_RESULT_BUF as *const vfs::GrantRec, count)
+    };
+    if count == 0 {
+        println("grants: (none)");
+        return;
+    }
+    for g in list {
+        print("  ");
+        print_principal(g.principal);
+        print("  ");
+        print_rights(g.rights);
+        println("");
+    }
+}
+
+/// 解析主体写法: `user:<n>` / `role:<n>` / `service:<n>` / `system:<n>` / `guest`。
+fn parse_principal(s: &str) -> Option<u64> {
+    if s == "guest" {
+        return Some(identity::GUEST);
+    }
+    let (kind, rest) = match s.find(':') {
+        Some(i) => (&s[..i], &s[i + 1..]),
+        None => return parse_u64_dec(s),
+    };
+    let n = parse_u64_dec(rest)?;
+    match kind {
+        "user" => Some(identity::user(n)),
+        "role" => Some(identity::role(n)),
+        "service" => Some(identity::service(n)),
+        "system" => Some((identity::CLASS_SYSTEM << 56) | (n & ((1 << 56) - 1))),
+        _ => None,
+    }
+}
+
+/// 解析权利串: 逗号 / `|` / `+` 分隔的名字, 或 0..=0o377 的八进制。
+fn parse_rights(s: &str) -> Option<u32> {
+    if s.as_bytes().iter().all(u8::is_ascii_digit) {
+        return parse_octal(s).map(|v| v & 0xFF);
+    }
+    let mut r = 0u32;
+    for part in s.split([',', '|', '+']) {
+        r |= match part {
+            "traverse" | "t" => identity::RIGHT_TRAVERSE,
+            "read" | "r" => identity::RIGHT_READ,
+            "write" | "w" => identity::RIGHT_WRITE,
+            "create" | "c" => identity::RIGHT_CREATE,
+            "delete" | "d" => identity::RIGHT_DELETE,
+            "exec" | "x" => identity::RIGHT_EXEC,
+            "admin" | "a" => identity::RIGHT_ADMIN,
+            "inherit" | "i" => identity::RIGHT_INHERIT,
+            "" => continue,
+            _ => return None,
+        };
+    }
+    if r == 0 {
+        None
+    } else {
+        Some(r)
+    }
+}
+
+/// 十进制无符号 u64 解析。
+fn parse_u64_dec(s: &str) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for c in s.bytes() {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+    }
+    Some(v)
+}
+
+/// 打印主体 (与 `identity` 的类别编码对应)。
+fn print_principal(p: u64) {
+    let class = p >> 56;
+    let n = p & ((1 << 56) - 1);
+    match class {
+        identity::CLASS_SYSTEM => {
+            print("system:");
+            print_u64(n);
+        }
+        identity::CLASS_SERVICE => {
+            print("service:");
+            print_u64(n);
+        }
+        identity::CLASS_USER => {
+            print("user:");
+            print_u64(n);
+        }
+        identity::CLASS_ROLE => {
+            print("role:");
+            print_u64(n);
+        }
+        identity::CLASS_GUEST => print("guest"),
+        _ => print_u64(p),
+    }
+}
+
+/// 打印权利位 (短名, 空格分隔)。
+fn print_rights(r: u32) {
+    const NAMES: [(u32, &str); 8] = [
+        (identity::RIGHT_TRAVERSE, "traverse"),
+        (identity::RIGHT_READ, "read"),
+        (identity::RIGHT_WRITE, "write"),
+        (identity::RIGHT_CREATE, "create"),
+        (identity::RIGHT_DELETE, "delete"),
+        (identity::RIGHT_EXEC, "exec"),
+        (identity::RIGHT_ADMIN, "admin"),
+        (identity::RIGHT_INHERIT, "inherit"),
+    ];
+    let mut first = true;
+    for (bit, name) in NAMES {
+        if r & bit != 0 {
+            if !first {
+                print(",");
+            }
+            print(name);
+            first = false;
+        }
+    }
+    if first {
+        print("none");
     }
 }
 
@@ -2642,13 +2803,11 @@ fn shell_stat(st: &ShellState, arg: &str, no_follow: bool) {
     print("  Type: ");
     println(entry_type_name(st.mode, st.is_dir != 0));
     print("  Mode: ");
-    print_mode(st.mode, st.is_dir != 0);
-    print("  Owner: domain ");
-    print_u64(st.owner as u64);
-    print("  Uid: ");
-    print_u64(st.uid as u64);
-    print("  Gid: ");
-    print_u64(st.gid as u64);
+    print_mode(st.mode, st.rights, st.is_dir != 0);
+    print("  Owner: ");
+    print_principal(st.owner);
+    print("  Rights: ");
+    print_rights(st.rights);
     print("  Links: ");
     print_u64(st.nlink as u64);
     print("  Size:  ");
@@ -2956,6 +3115,28 @@ fn shell_mfs_sync(arg: &str) {
     }
 }
 
+/// `mfs.migrate [vol]` — 把 MFS8 卷迁移到 MFS9 (身份模型); 省略卷号 = 主卷。
+fn shell_mfs_migrate(arg: &str) {
+    let arg = arg.trim();
+    let vol = if arg.is_empty() {
+        0
+    } else {
+        match parse_u64_dec(arg) {
+            Some(v) => v,
+            None => {
+                println("mfs.migrate: usage: mfs.migrate [volume]");
+                return;
+            }
+        }
+    };
+    let r = vfs::mfs_migrate(vol);
+    if r == 1 {
+        println("mfs.migrate: OK (MFS8 -> MFS9: rights + grant table)");
+    } else {
+        println("mfs.migrate: FAILED (only MFS8 volumes are accepted)");
+    }
+}
+
 /// `part.create <nsid> <MiB> [mbr]` — 在盘 `<nsid>` 上建一个 `<MiB>` 的分区 (`0` = 用尽剩余空间)。
 ///
 /// 表风格**按盘自适应**: 盘上已有分区表就沿用它的风格; **空白盘默认建 GPT**, 参数加 `mbr`
@@ -3076,13 +3257,14 @@ fn parse_radix(s: &str, radix: u32) -> Option<u32> {
     Some(v)
 }
 
-/// 打印 `ls -l` / `stat` 用的类型+权限字符串 (10 字符)。
+/// 打印 `ls -l` / `stat` 用的类型 + 权利字符串。
 ///
-/// 首字符优先取 `mode` 高 4 位的类型位 (MFS 会填, 能区分出软链接 `l`); 没有类型位
-/// 的文件服务 (fat32 / ext2 / exFAT / tmpfs) 回退到 `is_dir`。
-fn print_mode(mode: u16, is_dir: bool) {
-    const RWX: [u8; 9] = *b"rwxrwxrwx";
-    let mut out = [b'-'; 10];
+/// 首字符取 `mode` 高 4 位的类型位 (MFS 会填, 能区分出软链接 `l`); 没有类型位的
+/// 文件服务 (fat32 / ext2 / exFAT / tmpfs) 回退到 `is_dir`。MFS 的权利位按
+/// `t r w c d x a i` 显示 (缺位 `-`); 非 MFS (`rights == 0 && owner == 0`) 回退到
+/// 传统 `rwxrwxrwx` 三段显示。
+fn print_mode(mode: u16, rights: u32, is_dir: bool) {
+    let mut out = [b'-'; 11];
     out[0] = match mode & vfs::MODE_FTYPE_MASK {
         vfs::MODE_FTYPE_DIR => b'd',
         vfs::MODE_FTYPE_LINK => b'l',
@@ -3095,11 +3277,27 @@ fn print_mode(mode: u16, is_dir: bool) {
             }
         }
     };
-    for (i, slot) in out.iter_mut().enumerate().skip(1) {
-        let bit = 9 - i; // i=1 -> bit8 (owner r) ... i=9 -> bit0 (other x)
-        if mode & (1 << bit) != 0 {
-            *slot = RWX[i - 1];
+    if rights != 0 {
+        const LETTERS: [u8; 8] = *b"trwcdxai";
+        let mut i = 0usize;
+        while i < 8 {
+            if rights & (1 << i) != 0 {
+                out[i + 1] = LETTERS[i];
+            }
+            i += 1;
         }
+    } else {
+        // 非 MFS: 没有权利位, 用传统 rwx 三位组显示 `mode` 的低 9 位。
+        const RWX: [u8; 9] = *b"rwxrwxrwx";
+        let mut i = 0usize;
+        while i < 9 {
+            let bit = 8 - i;
+            if mode & (1 << bit) != 0 {
+                out[i + 1] = RWX[i];
+            }
+            i += 1;
+        }
+        out[10] = b' ';
     }
     print(unsafe { core::str::from_utf8_unchecked(&out) });
 }

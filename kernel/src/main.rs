@@ -413,6 +413,11 @@ pub extern "C" fn kernel_main() -> ! {
     // 授权: fat32_srv 经 IPC 调 block_srv (SendTo) 并共享缓冲页 (MapInto)。
     cap::grant(fat32_domain, cap::Capability::SendTo(block_domain));
     cap::grant(fat32_domain, cap::Capability::MapInto(block_domain));
+    // 身份模型: MFS 服务按 `msg.from` 查主体集 (不可伪造), 需要只读的 `Identity` 门禁。
+    cap::grant(mfs_domain, cap::Capability::Identity);
+    // shell 目前兼作登录/切换代理: 认证成功后用 `SYS_PRINCIPAL_BIND` 重绑本域主体。
+    // `auth` 服务落地后, 这张凭证会从 shell 收回并只授予 auth。
+    cap::grant(shell_domain, cap::Capability::Identity);
     // 授权: app 经 IPC 调 fat32_srv 读文件 (阶段 C), 并共享结果页 (MapInto)。
     cap::grant(app_domain, cap::Capability::SendTo(fat32_domain));
     cap::grant(app_domain, cap::Capability::MapInto(fat32_domain));

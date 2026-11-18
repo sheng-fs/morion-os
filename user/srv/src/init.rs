@@ -121,8 +121,9 @@ const POLICY: [(u64, Rule); 9] = [
     (CAP_KIND_IO_PORT, Rule::Only(&[4, 5, 11, 13])),
     // 网络端口: 仅 app(7) / shell(8) 的客户端源端口段 + httpd(23) 的 :80。
     (CAP_KIND_NET, Rule::Only(&[7, 8, 23])),
-    // 身份绑定: 只给监督者 init(14) —— 它决定"谁以什么主体运行"。
-    (CAP_KIND_IDENTITY, Rule::Only(&[14])),
+    // 身份绑定/查询: init(14) 是绑定信任根; mfs_srv(11) 只需只读查询;
+    // shell(8) 在 auth 落地前代理登录会话的主体绑定。
+    (CAP_KIND_IDENTITY, Rule::Only(&[8, 11, 14])),
 ];
 
 /// 正向要求: 这些域**必须**持有这些能力 (缺了说明授权遗漏或审计读取失灵)。
@@ -130,13 +131,15 @@ const POLICY: [(u64, Rule); 9] = [
 /// 有它"审计通过"才不是空话 —— 若 `SYS_CAP_AUDIT` 读不到任何能力 (门禁拒了 / 编码坏了),
 /// 这些条目会立刻暴露成 `MISSING`。只选**无条件**签发的能力 (不依赖是否探测到某台
 /// PCI 设备), 故任意测试配置下都成立; 设备相关的 MMIO 不能放进这里 (无该网卡时合法缺失)。
-const REQUIRED: [(u64, u64); 11] = [
+const REQUIRED: [(u64, u64); 13] = [
     (4, CAP_KIND_IRQ),       // kbd: IRQ1 (无条件)
     (5, CAP_KIND_IO_PORT),   // block: IDE 端口区间 (无条件)
     (6, CAP_KIND_SEND_TO),   // fat32_srv → block_srv
     (7, CAP_KIND_SPAWN),     // app
     (8, CAP_KIND_SPAWN),     // shell
+    (8, CAP_KIND_IDENTITY),  // shell: 登录会话主体绑定 (auth 落地前的代理)
     (11, CAP_KIND_IO_PORT),  // mfs_srv: CMOS RTC
+    (11, CAP_KIND_IDENTITY), // mfs_srv: 按 msg.from 查询主体集
     (14, CAP_KIND_SPAWN),    // init (本域)
     (14, CAP_KIND_IDENTITY), // init: 主体绑定信任根
     (15, CAP_KIND_FB),       // gfx_srv: 帧缓冲

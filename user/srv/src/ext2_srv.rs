@@ -1482,11 +1482,7 @@ pub fn run() {
                 let path = unsafe { core::str::from_utf8_unchecked(&msg.payload[..len]) };
                 sys_reply(ext2_unlink(path).unwrap_or(u64::MAX));
             }
-            // ext2 服务不实现权限位 / 属主改动 (只读兼容定位): 明确回「不支持」。
-            vfs::VFS_CHMOD_TAG | vfs::MFS_CHOWN_TAG => {
-                sys_reply(vfs::err_reply(vfs::VFS_ENOTSUP));
-            }
-            // 未实现的写类 tag (MKDIR / RMDIR / TRUNCATE / RENAME / ...) 一律拒绝。
+            // ext2 服务不实现授权表 (只读兼容定位): 未实现 tag 一律拒绝。
             _ => {
                 sys_reply(u64::MAX);
             }

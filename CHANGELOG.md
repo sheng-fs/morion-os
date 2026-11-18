@@ -6,6 +6,37 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-11-18
+
+**身份模型落地：Principal + Grant（MFS9），彻底移除 uid/gid。**
+
+### 新增
+
+- **内核主体模型**：`Domain.principals: [u64; 4]` + `SYS_PRINCIPAL_INFO/BIND/OF(70–72)`；
+  新增 `Capability::Identity`（init 绑定、mfs 只读查询、shell 过渡登录代理）。
+- **MorionFS MFS9**：节点元数据 `+0` 改存属主权利位、`+32` 改存 `owner_principal: u64`；
+  新增卷级 **GRANT_TABLE**（`MFGT` 块链，24 B 条目，COW + 随快照回滚，GC 视为可达根）。
+- **显式授权接口**：`grant(path, principal, rights)` / `revoke(path, principal)` /
+  `grants(path)`；shell 命令 `grant` / `revoke` / `grants` / `whoami` / `id`。
+- **`mfs.migrate [vol]`**：把 MFS8 卷就地迁移到 MFS9（uid/gid → 主体、rwx → 权利位、
+  group/other 位 → role grant）；旧卷挂载失败时 mfs_srv 进入只服务迁移的降级循环。
+
+### 变更
+
+- **移除 `chmod` / `chown`**：shell 不再提供；`Stat` / `DirEntry` 的 `uid/gid` 改为
+  `owner: u64` + `rights: u32`；`ls -l` / `stat` 显示主体与权利。
+- **`SYS_CRED(67)` 退役**：`su` / `login` 改用 `SYS_PRINCIPAL_BIND`；sysinfo 改用
+  `SYS_PRINCIPAL_INFO`。
+- **MFS8 卷拒绝挂载**（不再自动重格），需显式 `mfs.migrate` 或 `mkfs.mfs`。
+
+### 验证
+
+- `make fmt` / `make clippy` 全绿；内核单测 72 passed。
+- QEMU 全量回归 `REGRESS_EXIT=0`：FS-13 改为 grant/revoke + GC 持久性；
+  FS-34..37 改为 principal 语义（无 grant → `EPERM`、授权可读、非属主授权/撤销 → `EPERM`、
+  `ENOENT` 可区分）；`cap-audit: domains=28 caps=124 violations=0`。
+- **提示**：`make iso` 不构建 `hello.mex`，跑回归前需 `make hello`。
+
 ## [Unreleased] — 2026-11-15
 
 **AMD-Vi、通用驱动三件套与原地重启/控制台安全加固。**

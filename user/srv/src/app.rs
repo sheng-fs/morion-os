@@ -1,4 +1,5 @@
 use crate::common::*;
+use morion::identity;
 use morion::syscall::*;
 use morion::vfs;
 
@@ -66,12 +67,17 @@ fn fs13_stat(path: &str) -> Option<vfs::Stat> {
     Some(unsafe { core::ptr::read_unaligned(vfs::RESULT_BUF as *const vfs::Stat) })
 }
 
-/// FS-13 辅助: 从 `mode` 取**权限位** (低 12 位)。
-///
-/// M5c 起 `mode` 的高 4 位是节点类型 (见 `vfs::MODE_FTYPE_*`), 自测比较权限时统一用它
-/// 剥掉类型位, 否则「0o644」这类断言会被类型位顶掉。
-fn fs13_perm(mode: u16) -> u16 {
-    mode & !vfs::MODE_FTYPE_MASK
+/// FS-13 辅助: 读 `path` 的授权表, 确认存在 `(principal, rights)` 条目。
+fn fs13_grant_has(path: &str, principal: u64, rights: u32) -> bool {
+    let n = vfs::grants_into(path, vfs::RESULT_BUF);
+    if n == u64::MAX {
+        return false;
+    }
+    let count = n as usize / core::mem::size_of::<vfs::GrantRec>();
+    let list =
+        unsafe { core::slice::from_raw_parts(vfs::RESULT_BUF as *const vfs::GrantRec, count) };
+    list.iter()
+        .any(|g| g.principal == principal && g.rights & rights == rights)
 }
 
 /// FS-13 辅助: 读 `fd` 的 [off, off+count) 并确认整段为 0 (稀疏区验证用)。
@@ -1415,11 +1421,11 @@ pub fn run() {
         println("app: FS13 size FAILED");
         return;
     }
-    if st13.owner != APP_DOMAIN as u16 {
+    if st13.owner != identity::user(1000) {
         println("app: FS13 owner FAILED");
         return;
     }
-    if fs13_perm(st13.mode) != 0o644 || st13.nlink != 1 || st13.is_dir != 0 {
+    if st13.rights != 0x56 || st13.nlink != 1 || st13.is_dir != 0 {
         println("app: FS13 default meta FAILED");
         return;
     }
@@ -1432,17 +1438,17 @@ pub fn run() {
         return;
     }
 
-    // chmod 后 mode 必须改; 再经一次 GC 仍保持。
-    if vfs::chmod(FS13_FILE, 0o600) != 1 {
-        println("app: FS13 chmod FAILED");
+    // 授权表: grant 后条目可见, 再经一次 GC 仍保持 (授权表随 COW 落盘)。
+    if vfs::grant(FS13_FILE, identity::role(42), identity::RIGHT_READ) != 1 {
+        println("app: FS13 grant FAILED");
         return;
     }
-    if fs13_stat(FS13_FILE).map(|s| fs13_perm(s.mode)) != Some(0o600) {
-        println("app: FS13 chmod readback FAILED");
+    if !fs13_grant_has(FS13_FILE, identity::role(42), identity::RIGHT_READ) {
+        println("app: FS13 grant readback FAILED");
         return;
     }
     if vfs::mfs_gc() == u64::MAX {
-        println("app: FS13 GC after chmod FAILED");
+        println("app: FS13 GC after grant FAILED");
         return;
     }
     let st13b = match fs13_stat(FS13_FILE) {
@@ -1452,8 +1458,21 @@ pub fn run() {
             return;
         }
     };
-    if fs13_perm(st13b.mode) != 0o600 || st13b.ctime < FS13_EPOCH_FLOOR {
+    if st13b.rights != 0x56 || st13b.owner != identity::user(1000) || st13b.ctime < FS13_EPOCH_FLOOR
+    {
         println("app: FS13 meta lost after GC FAILED");
+        return;
+    }
+    if !fs13_grant_has(FS13_FILE, identity::role(42), identity::RIGHT_READ) {
+        println("app: FS13 grant lost after GC FAILED");
+        return;
+    }
+    if vfs::revoke(FS13_FILE, identity::role(42)) != 1 {
+        println("app: FS13 revoke FAILED");
+        return;
+    }
+    if fs13_grant_has(FS13_FILE, identity::role(42), identity::RIGHT_READ) {
+        println("app: FS13 revoke readback FAILED");
         return;
     }
 
@@ -1528,7 +1547,7 @@ pub fn run() {
         return;
     }
     vfs::close(moved);
-    if fs13_stat(FS13_MOVED).map(|s| (fs13_perm(s.mode), s.size)) != Some((0o600, 4096)) {
+    if fs13_stat(FS13_MOVED).map(|s| (s.rights, s.size)) != Some((0x56, 4096)) {
         println("app: FS13 renamed meta FAILED");
         return;
     }
@@ -1595,7 +1614,7 @@ pub fn run() {
         unsafe { core::slice::from_raw_parts(vfs::RESULT_BUF as *const vfs::DirEntry, dent13) };
     if dent13 != 2
         || !dlist13.iter().all(|de| {
-            fs13_perm(de.mode) != 0 && de.mtime >= FS13_EPOCH_FLOOR && de.owner == APP_DOMAIN as u16
+            de.rights != 0 && de.mtime >= FS13_EPOCH_FLOOR && de.owner == identity::user(1000)
         })
     {
         println("app: FS13 readdir meta FAILED");
@@ -1620,7 +1639,7 @@ pub fn run() {
     }
     let ok_after = fs11_verify_pages(after, 0, 1, 0x60);
     vfs::close(after);
-    if !ok_after || fs13_stat(FS13_DST).map(|s| fs13_perm(s.mode)) != Some(0o600) {
+    if !ok_after || fs13_stat(FS13_DST).map(|s| s.rights) != Some(0x56) {
         println("app: FS13 content after GC FAILED");
         return;
     }
@@ -1675,7 +1694,7 @@ pub fn run() {
             return;
         }
     };
-    if sa.nlink != 2 || sb.nlink != 2 || sa.size != 4096 || fs13_perm(sa.mode) != 0o644 {
+    if sa.nlink != 2 || sb.nlink != 2 || sa.size != 4096 || sa.rights != 0x56 {
         println("app: FS14 nlink FAILED");
         return;
     }
@@ -3461,13 +3480,13 @@ pub fn run() {
             return;
         }
         // 主 MFS 卷 = nvme nsid 2 (build/mfs.img 整盘; 与 FS-23 的判据一致)。
-        // 裸读扇区 0 = 超级块副本 A: +0 magic "MFS8", 块头 8 字节后 +24 是 gen(u64)。
+        // 裸读扇区 0 = 超级块副本 A: +0 magic "MFS9", 块头 8 字节后 +24 是 gen(u64)。
         let raw = vfs::RESULT_BUF as *mut u8;
         if !block_disk_read(2, 0, raw) {
             println("app: FS32 raw superblock read FAILED");
             return;
         }
-        if read_u32(raw) != 0x4D46_5338 {
+        if read_u32(raw) != 0x4D46_5339 {
             println("app: FS32 on-disk magic mismatch FAILED");
             return;
         }
@@ -3497,11 +3516,10 @@ pub fn run() {
         println(" persisted on disk (raw superblock match, readback ok)");
     }
 
-    // 36. FS-34..37 自测 (04b 权限与多用户): 低权身份端到端。
-    //     `mfs_srv` 按**发起域**静态映射身份 —— 引导期服务域 = uid 0, 运行期新建域 = uid 1000。
-    //     app 本身是引导期服务域 (root), 故先以 root 造夹具, 再 `spawn_file` 一个**新域**里的
-    //     `user/hello`(拿到 uid 1000)去跑权限用例; hello 把 4 个结果字节写进
-    //     `/mfs/pub/perm.result`, 这里读回断言。详见 `fs34_perm_suite`。
+    // 36. FS-34..37 自测 (身份模型): 未绑定主体 (guest) 的端到端授权。
+    //     app (user:1000) 只通过显式 grant 对 guest 开放; `spawn_file` 起的新域没有主体,
+    //     mfs_srv 回退为 guest。hello 把 4 个结果字节写进 `/mfs/pub/perm.result`, 这里读回断言。
+    //     (注意: `make iso` 不构建 hello, 回归前需 `make hello`。)
     if fs34_perm_suite().is_none() {
         return;
     }
@@ -3509,56 +3527,62 @@ pub fn run() {
     println("app: SELFTEST DONE");
 }
 
-/// FS-34..37 (04b): 权限与多用户的端到端自测 (见调用点注释)。
+/// FS-34..37: Principal + Grant 的端到端自测 (见调用点注释)。
 ///
 /// 夹具开关 `perm.go` 决定 hello 是否跑权限用例 —— FS-27/28 复用的 hello 实例看不到它。
 fn fs34_perm_suite() -> Option<()> {
     const PUB: &str = "/mfs/pub";
     const CASE34: &str = "/mfs/pub/case34.txt";
     const CASE35: &str = "/mfs/pub/case35.txt";
+    const CASE36: &str = "/mfs/pub/case36.txt";
     const GATE: &str = "/mfs/pub/perm.go";
     const RESULT: &str = "/mfs/pub/perm.result";
-    const STICKY: &str = "/mfs/sticky";
-    const STICKY_ROOT: &str = "/mfs/sticky/rootfile.txt";
     const HELLO: &str = "/hello.mex";
 
-    // 1) root 造夹具 (已存在时 mkdir/creat 的失败可忽略, 靠 chmod 把模式定死)。
+    // 1) app (user:1000) 造夹具: 只通过显式 grant 对 `guest` 开放。
+    //    运行期新域没有绑定主体, mfs_srv 回退为 `guest` —— 正好用来验证主体授权。
     vfs::mkdir(PUB);
-    if vfs::chmod_into(PUB, 0o777, vfs::RESULT_BUF) == u64::MAX {
-        println("app: FS34 chmod /mfs/pub FAILED");
+    if vfs::grant(
+        PUB,
+        identity::GUEST,
+        identity::RIGHT_TRAVERSE
+            | identity::RIGHT_READ
+            | identity::RIGHT_WRITE
+            | identity::RIGHT_CREATE
+            | identity::RIGHT_DELETE,
+    ) != 1
+    {
+        println("app: FS34 grant /mfs/pub FAILED");
         return None;
     }
+    // case34: 无任何 grant —— guest 打开必须被拒。
     let fd = vfs::creat(CASE34);
     if fd == u64::MAX {
         println("app: FS34 creat case34 FAILED");
         return None;
     }
     vfs::close(fd);
-    if vfs::chmod_into(CASE34, 0o000, vfs::RESULT_BUF) == u64::MAX {
-        println("app: FS34 chmod case34 FAILED");
-        return None;
-    }
+    // case35 / case36: guest 有 READ。
     let fd = vfs::creat(CASE35);
     if fd == u64::MAX || vfs::write(fd, 0, b"hello") != 5 {
         println("app: FS34 creat/write case35 FAILED");
         return None;
     }
     vfs::close(fd);
-    if vfs::chmod_into(CASE35, 0o666, vfs::RESULT_BUF) == u64::MAX {
-        println("app: FS34 chmod case35 FAILED");
+    if vfs::grant(CASE35, identity::GUEST, identity::RIGHT_READ) != 1 {
+        println("app: FS34 grant case35 FAILED");
         return None;
     }
-    vfs::mkdir(STICKY);
-    if vfs::chmod_into(STICKY, 0o1777, vfs::RESULT_BUF) == u64::MAX {
-        println("app: FS34 chmod /mfs/sticky FAILED");
-        return None;
-    }
-    let fd = vfs::creat(STICKY_ROOT);
+    let fd = vfs::creat(CASE36);
     if fd == u64::MAX {
-        println("app: FS34 creat sticky/rootfile FAILED");
+        println("app: FS34 creat case36 FAILED");
         return None;
     }
     vfs::close(fd);
+    if vfs::grant(CASE36, identity::GUEST, identity::RIGHT_READ) != 1 {
+        println("app: FS34 grant case36 FAILED");
+        return None;
+    }
     // 夹具开关 + 结果位图 (先清零, 免得读到上一轮)。
     let fd = vfs::creat(GATE);
     if fd == u64::MAX {
@@ -3566,19 +3590,27 @@ fn fs34_perm_suite() -> Option<()> {
         return None;
     }
     vfs::close(fd);
+    if vfs::grant(GATE, identity::GUEST, identity::RIGHT_READ) != 1 {
+        println("app: FS34 grant perm.go FAILED");
+        return None;
+    }
     let fd = vfs::creat(RESULT);
     if fd == u64::MAX || vfs::write(fd, 0, b"0000") != 4 {
         println("app: FS34 creat/write perm.result FAILED");
         return None;
     }
     vfs::close(fd);
-    // 结果文件要给低权身份**可写** (hello 在 uid 1000 下写回位图), 故放开到 0666。
-    if vfs::chmod_into(RESULT, 0o666, vfs::RESULT_BUF) == u64::MAX {
-        println("app: FS34 chmod perm.result FAILED");
+    if vfs::grant(
+        RESULT,
+        identity::GUEST,
+        identity::RIGHT_READ | identity::RIGHT_WRITE,
+    ) != 1
+    {
+        println("app: FS34 grant perm.result FAILED");
         return None;
     }
 
-    // 2) 以**新域**跑 hello (uid 1000)。
+    // 2) 以**新域**跑 hello (未绑定主体 => guest)。
     let base = sys_domain_count();
     let child = match morion::exec::spawn_file(HELLO) {
         Some(d) => d,
@@ -3615,7 +3647,7 @@ fn fs34_perm_suite() -> Option<()> {
         println(")");
         return None;
     }
-    println("app: FS34-37 permission suite OK (low-priv uid 1000 end-to-end)");
+    println("app: FS34-37 permission suite OK (guest principal, grant/revoke end-to-end)");
     // 关掉开关: 之后的 hello 实例 (如 shell `run`) 不再重复共享自测缓冲页。
     vfs::unlink(GATE);
     Some(())

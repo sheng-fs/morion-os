@@ -2041,9 +2041,9 @@ pub fn run() {
                             size: if e.is_dir { 0 } else { e.size },
                             is_dir: u32::from(e.is_dir),
                             mode: if e.is_dir { 0o755 } else { 0o644 },
+                            _pad: 0,
                             owner: 0,
-                            uid: 0,
-                            gid: 0,
+                            rights: 0,
                             nlink: 1,
                             mtime: e.mtime,
                             ctime: e.mtime,
@@ -2154,11 +2154,7 @@ pub fn run() {
                 };
                 sys_reply(n);
             }
-            // exFAT 没有权限位 / 属主字段: 明确回「不支持」, 不假装成功。
-            vfs::VFS_CHMOD_TAG | vfs::MFS_CHOWN_TAG => {
-                sys_reply(vfs::err_reply(vfs::VFS_ENOTSUP));
-            }
-            // 其余未实现 tag (rename/link 等) 一律拒绝。
+            // exFAT 没有权限位 / 授权表: 未实现 tag 一律拒绝。
             _ => {
                 sys_reply(u64::MAX);
             }

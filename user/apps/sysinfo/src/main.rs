@@ -1,7 +1,7 @@
 //! 只读系统信息面板。
 //!
 //! - `uname` / release / build 来自现有 `SYS_UNAME`；
-//! - uid / gid 来自 `SYS_CRED`（[`morion::syscall::sys_cred_get`]）；
+//! - 主体集合来自 `SYS_PRINCIPAL_INFO`（[`morion::syscall::sys_principal_info`]）；
 //! - 存活域数与空闲物理帧来自 `SYS_DOMAIN_COUNT` / `SYS_FRAME_FREE`；
 //! - 卷信息是 **df 风格**的：MorionFS 有 `MFS_STAT`（总块 / 空闲块），
 //!   其余文件服务没有容量接口，故只探测挂载点是否可打开，并明确标注「无容量 API」；
@@ -14,7 +14,7 @@
 
 use morion::gfx::{self, AppWindow, Event, Key, Rect, Theme, CHAR_HEIGHT};
 use morion::syscall::{
-    domain_id, println, sys_cred_get, sys_domain_count, sys_frame_free, sys_uname,
+    domain_id, println, sys_domain_count, sys_frame_free, sys_principal_info, sys_uname,
 };
 use morion::vfs;
 
@@ -125,7 +125,7 @@ fn collect() -> [Line; MAX_LINES] {
     let release_len = sys_uname(&mut release, 1) as usize;
     let mut build = [0u8; 32];
     let build_len = sys_uname(&mut build, 2) as usize;
-    let (uid, gid) = sys_cred_get().unwrap_or((u16::MAX, u16::MAX));
+    let principals = sys_principal_info().unwrap_or([0; 4]);
     let frames = sys_frame_free();
     let free_mib = frames.saturating_mul(4096) / (1024 * 1024);
     let domains = sys_domain_count();
@@ -143,10 +143,12 @@ fn collect() -> [Line; MAX_LINES] {
     lines[4]
         .push_str("domain  : ")
         .push_u64(domain_id())
-        .push_str("   uid=")
-        .push_u64(uid as u64)
-        .push_str(" gid=")
-        .push_u64(gid as u64);
+        .push_str("   principal=");
+    if principals[0] == 0 {
+        lines[4].push_str("unbound");
+    } else {
+        lines[4].push_u64(principals[0]);
+    }
     lines[5]
         .push_str("domains : ")
         .push_u64(domains)
