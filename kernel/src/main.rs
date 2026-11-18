@@ -463,6 +463,9 @@ pub extern "C" fn kernel_main() -> ! {
     // 授权: init (域 14, E3c 监督者) —— 造进程 + 从 FAT32 卷读服务镜像 (共用中转页) +
     // 经 mount_srv 解析路径 + 向 echo 发控制消息。它是唯一持有 `SYS_SPAWN_ELF_AT` 的域。
     cap::grant(init_domain, cap::Capability::Spawn);
+    // 身份模型 (Principal + Grant): init 是主体绑定的信任根 —— 它给服务绑
+    // `service:<domain>`、给自己绑 `system:init`。只有持 `Identity` 的域能改别域主体。
+    cap::grant(init_domain, cap::Capability::Identity);
     cap::grant(init_domain, cap::Capability::SendTo(fat32_domain));
     cap::grant(init_domain, cap::Capability::MapInto(fat32_domain));
     cap::grant(init_domain, cap::Capability::SendTo(mount_domain));

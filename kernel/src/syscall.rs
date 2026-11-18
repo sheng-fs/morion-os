@@ -218,6 +218,22 @@ pub const SYS_ENCLAVE_MAP: u64 = 68;
 /// 描述页的 `dma_iova` 清 0；返回 `1`（"本来就没占用"的幂等路径同样返回 `1`）。失败返回
 /// `ENCLAVE_ERR_*`。实现在 [`crate::device::syscall_enclave_detach`]。
 pub const SYS_ENCLAVE_DETACH: u64 = 69;
+/// 读取本域**主体集合**（PrincipalSet）：`rdi = 用户缓冲(4 × u64)`。
+///
+/// 写回 `[primary, role0, role1, role2]`，未使用的槽为 `0`。无能力门禁 ——
+/// 每个域都可以查自己的身份。身份由内核保存在域结构里，原地重启后保留。
+/// 见 [docs/design-identity.md](../docs/design-identity.md)。
+pub const SYS_PRINCIPAL_INFO: u64 = 70;
+/// 绑定目标域的**主体集合**：`rdi = 目标域`、`rsi = 用户缓冲(4 × u64)`。
+///
+/// 门禁 `Capability::Identity`（只授予 `init` 与身份服务）。用于登录会话绑定
+/// 用户主体、`init` 绑定服务主体。返回 1 / 0。
+pub const SYS_PRINCIPAL_BIND: u64 = 71;
+/// 查询**指定域**的主体集合：`rdi = 目标域`、`rsi = 用户缓冲(4 × u64)`。
+///
+/// 门禁 `Capability::Identity`。文件服务用它按 IPC 的 `msg.from` 取得发起者主体，
+/// 因而请求里自报的身份不可信。域不存在返回 0。
+pub const SYS_PRINCIPAL_OF: u64 = 72;
 
 /// 帧缓冲几何 (`SYS_FB_INFO` 写回用户的布局, 与用户态 `morion::syscall::FbInfo` 严格对应)。
 #[repr(C)]
@@ -1189,8 +1205,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 }
             }
             for i in 0..pages {
-                match crate::memory::paging::try_map_mmio(domain, a1 + i * 4096, base + i * 4096)
-                {
+                match crate::memory::paging::try_map_mmio(domain, a1 + i * 4096, base + i * 4096) {
                     Ok(()) => {}
                     Err(e) => {
                         // 半途失败: 把本次已建立的页逐一摘掉, 不留半张映射。
@@ -1287,6 +1302,49 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         SYS_DEVICE_GRANT => crate::device::syscall_grant(a1, a2, a3),
         SYS_ENCLAVE_MAP => crate::device::syscall_enclave_map(a1, a2, a3),
         SYS_ENCLAVE_DETACH => crate::device::syscall_enclave_detach(a1, a2, a3),
+        // 身份模型 (Principal + Grant): 内核只保存/搬运域的主体集, 不解释其语义。
+        SYS_PRINCIPAL_INFO => {
+            let me = crate::scheduler::current_domain();
+            let set = crate::domain::principals_of(me).unwrap_or([0; 4]);
+            if !user_buf_ok(a1, 32) {
+                return 0;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(set.as_ptr(), a1 as *mut u64, 4);
+            }
+            1
+        }
+        SYS_PRINCIPAL_BIND => {
+            let me = crate::scheduler::current_domain();
+            if !crate::cap::has(me, crate::cap::Capability::Identity) {
+                return 0;
+            }
+            if !user_buf_ok(a2, 32) {
+                return 0;
+            }
+            let mut set = [0u64; 4];
+            unsafe {
+                core::ptr::copy_nonoverlapping(a2 as *const u64, set.as_mut_ptr(), 4);
+            }
+            crate::domain::set_principals(a1, set) as u64
+        }
+        SYS_PRINCIPAL_OF => {
+            let me = crate::scheduler::current_domain();
+            if !crate::cap::has(me, crate::cap::Capability::Identity) {
+                return 0;
+            }
+            let set = match crate::domain::principals_of(a1) {
+                Some(set) => set,
+                None => return 0,
+            };
+            if !user_buf_ok(a2, 32) {
+                return 0;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(set.as_ptr(), a2 as *mut u64, 4);
+            }
+            1
+        }
         SYS_CAP_AUDIT => {
             // 能力审计 (②): 持 `Spawn` 的可信域 (init 监督者) 枚举 `a1` 域第 `a2` 个能力槽,
             // 供其按最小权限策略核对引导期授权。非 `Spawn` 持有者一律拒绝 (返回 0, 与"空槽"
@@ -1541,7 +1599,12 @@ mod tests {
     fn console_access_is_limited_to_frontends_and_input_sources() {
         // 键盘输入源: kbd 与 xHCI 是固定域号, 不需要额外能力。
         assert!(console_access_allowed_with(KBD_DOMAIN, false, false, false));
-        assert!(console_access_allowed_with(XHCI_DOMAIN, false, false, false));
+        assert!(console_access_allowed_with(
+            XHCI_DOMAIN,
+            false,
+            false,
+            false
+        ));
         // 终端前端 (Spawn) / 屏幕接管方 (Fb)。
         assert!(console_access_allowed_with(8, false, true, false));
         assert!(console_access_allowed_with(15, false, false, true));

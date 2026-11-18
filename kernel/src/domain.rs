@@ -25,6 +25,12 @@ pub struct Domain {
     pub id: u64,
     /// 该域页表根 (PML4) 的物理地址。
     pub pml4: u64,
+    /// 主体集合 (PrincipalSet): `[primary, role0, role1, role2]`。
+    ///
+    /// 内核不解释这些值的含义, 只保证它们由 `SYS_PRINCIPAL_BIND` (持
+    /// `Capability::Identity`) 写入、由 `SYS_PRINCIPAL_INFO/OF` 读出 —— 身份因此
+    /// **不可由消息自报伪造**。原地重启 (`reset`) 保留主体集, 域销毁时才清除。
+    pub principals: [u64; 4],
 }
 
 /// 全局域表 (按 id 索引; `None` = 已销毁的空槽, 该 id 可被复用)。
@@ -221,7 +227,34 @@ impl Domain {
             }
         }
 
-        Self { id, pml4 }
+        Self {
+            id,
+            pml4,
+            principals: [0; 4],
+        }
+    }
+}
+
+/// 读取域的主体集 (PrincipalSet)；域不存在返回 `None`。
+pub fn principals_of(id: u64) -> Option<[u64; 4]> {
+    DOMAINS
+        .lock()
+        .get(id as usize)
+        .and_then(|slot| slot.as_ref())
+        .map(|domain| domain.principals)
+}
+
+/// 写入域的主体集；域不存在返回 `false`。
+///
+/// 门禁在 syscall 层 (`Capability::Identity`)；这里只做存储。
+pub fn set_principals(id: u64, principals: [u64; 4]) -> bool {
+    let mut domains = DOMAINS.lock();
+    match domains.get_mut(id as usize).and_then(|slot| slot.as_mut()) {
+        Some(domain) => {
+            domain.principals = principals;
+            true
+        }
+        None => false,
     }
 }
 
@@ -230,7 +263,11 @@ mod tests {
     use super::*;
 
     fn slot(id: u64, pml4: u64) -> Option<Domain> {
-        Some(Domain { id, pml4 })
+        Some(Domain {
+            id,
+            pml4,
+            principals: [0; 4],
+        })
     }
 
     /// 建域挑槽位的策略: 空表追加; 有空槽就**复用** (域 id 是各全局表的下标,

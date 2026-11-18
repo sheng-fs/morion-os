@@ -183,6 +183,9 @@ UEFI 固件
 | 67 | `SYS_CRED` | `rdi=操作, rsi=参数, rdx=参数` | **进程身份**（多用户）：`0` = 查自己（返回 `(uid<<32)\|gid`）、`1` = 设置自己、`2` = 查指定域（只读）。只有 `uid 0` 能切换成别的身份；身份按域保存，文件服务按 IPC 的 `msg.from` 判定发起者 |
 | 68 | `SYS_ENCLAVE_MAP` | `rdi=设备选择, rsi=期望 IOVA, rdx=窗口字节数` | **性能飞地运行期设备窗口映射**（§6.2 最小切片）：`rdi = u64::MAX` 表示本域设备（或 `bus<<16\|dev<<8\|func`）；`rsi = 0` 由内核自动分配（每域 64 MiB、4 KiB 粒度）。返回实际生效的 IOVA，失败返回 `u64::MAX - n`。须持有该设备 BAR 的 `Capability::Mmio`；同一 BAR 已被占用返回 `ENCLAVE_ERR_ALREADY_OWNED` |
 | 69 | `SYS_ENCLAVE_DETACH` | `rdi=设备选择` | **解除飞地设备独占**（§6.2）：恢复启动时的恒等窗口、撤销 IOVA 叶项、归还自动分配的 IOVA，并清空描述页 `dma_iova`；返回 `1`（幂等路径同样返回 `1`）或 `ENCLAVE_ERR_*` |
+| 70 | `SYS_PRINCIPAL_INFO` | `rdi=缓冲(4×u64)` | **读本域主体集合**（Principal + Grant）：写回 `[primary, role0, role1, role2]`，未用槽为 0。无能力门禁，每个域只能查自己 |
+| 71 | `SYS_PRINCIPAL_BIND` | `rdi=目标域, rsi=缓冲(4×u64)` | **绑定目标域主体集合**：门禁 `Capability::Identity`（只授 `init` / 身份服务）。登录会话与服务主体由此绑定；返回 1/0 |
+| 72 | `SYS_PRINCIPAL_OF` | `rdi=目标域, rsi=缓冲(4×u64)` | **查询指定域主体集合**：门禁 `Capability::Identity`。文件服务按 IPC `msg.from` 取发起者，请求里自报身份不可信；域不存在返回 0 |
 
 ### MSR 配置（`syscall::init()`）
 
@@ -333,7 +336,7 @@ UEFI 固件
 - `grant(domain: u64, cap: Capability) -> bool`
 - `revoke(domain: u64, cap: Capability) -> bool`
 - `grant` / `revoke` 保存并恢复中断使能状态，避免 boot 期（IF=0）被提前开中断。
-- `Capability::SendTo(u64)` / `Capability::MapInto(u64)` / `Capability::Irq(u8)` / `Capability::Mmio(u64)` / `Capability::IoPort(u16, u16)` / `Capability::Spawn` / `Capability::Fb`，每域 `CAP_SLOTS = 32`（自测域 app 要把 fat32/mount/tmpfs/mfs/ext2/exfat/block/echo/gfx 的 `SendTo`+`MapInto` 全授一遍，16 个槽不够 —— 槽满时 `grant` 会打印 `[WARN] capability table full: grant dropped`）
+- `Capability::SendTo(u64)` / `Capability::MapInto(u64)` / `Capability::Irq(u8)` / `Capability::Mmio(u64)` / `Capability::IoPort(u16, u16)` / `Capability::Spawn` / `Capability::Fb` / `Capability::Identity`，每域 `CAP_SLOTS = 32`（自测域 app 要把 fat32/mount/tmpfs/mfs/ext2/exfat/block/echo/gfx 的 `SendTo`+`MapInto` 全授一遍，16 个槽不够 —— 槽满时 `grant` 会打印 `[WARN] capability table full: grant dropped`）
 - `Spawn`（E1）无参数 —— 它就是「可以造进程」这张凭证：`SYS_SPAWN_ELF` 建新域 + 载入镜像 + 起任务全靠它。默认不授予，引导期只给自测域（将来给 shell / init）。`SYS_CAP_SEND` 的 `kind` 相应加 `4=CAP_KIND_SPAWN`（`arg` 忽略）。
 - `Fb`（G1 图形子系统）无参数 —— 「可访问帧缓冲」这张凭证：`SYS_FB_INFO` / `SYS_FB_MAP` / `SYS_FB_TAKEOVER` 全靠它。`Mmio` 按页对齐基址**逐页**匹配（设备 BAR 一页一条），而帧缓冲是整块（可达上千页），逐页授权塞不下有限的能力槽（`CAP_SLOTS`），故单列一类。引导期只给 `gfx_srv`（域 15）；`kind` 加 `5=CAP_KIND_FB`（`arg` 忽略）。
 - `IoPort(u16, u16)`（**D0**）—— 端口区间 `[base, base + len)` 的访问凭证（`SYS_PORT_IN8/IN16/OUT8/OUT16`）。端口是**纯平坦地址空间**（没有 MMIO 那种页基址），故按**半开区间**授权而不是逐页：引导期给 `block_srv` `0x1F0..0x1F8`（IDE PIO 回退路径）、`mfs_srv` / `exfat_srv` `0x70..0x72`（CMOS RTC 时间戳）。匹配走 [`has_port(domain, port)`](../../kernel/src/cap.rs)（区间匹配，与 `has` 的精确匹配不同）。**D0 之前端口 syscall 无门禁**，任何域都能读写任意端口。`kind` 加 `6=CAP_KIND_IO_PORT`，`arg = (base << 16) | len`。

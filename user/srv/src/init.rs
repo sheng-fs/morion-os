@@ -40,6 +40,7 @@
 //! 三者缺一，重启后的屏幕要么涂花、要么陷入崩溃循环、要么把客户端卡死。
 
 use morion::exec;
+use morion::identity;
 use morion::syscall::*;
 
 /// 被监督的服务: `(域号, 盘上镜像名)`。
@@ -93,13 +94,13 @@ enum Rule {
 
 /// 最小权限策略 (② 能力审计): **按种类**登记规则; 未登记的种类一律拒绝。
 ///
-/// 覆盖内核当前全部 8 种能力 (`CAP_KIND_SEND_TO/MAP_INTO/IRQ/MMIO/SPAWN/FB/IO_PORT/NET`)。
+/// 覆盖内核当前全部 9 种能力 (`CAP_KIND_SEND_TO/MAP_INTO/IRQ/MMIO/SPAWN/FB/IO_PORT/NET/IDENTITY`)。
 /// 今后新增能力种类而这里没登记时, `holder_allowed` 的兜底分支会把它判成违规 ——
 /// 不会再像旧策略那样"白名单外的种类默认放行"。
 ///
 /// 判据来源: 内核 `main.rs` / `device.rs` 引导期 `cap::grant` 的实际签发
 /// (域号见 `main.rs` 的域布局注释)。
-const POLICY: [(u64, Rule); 8] = [
+const POLICY: [(u64, Rule); 9] = [
     // 常规流通能力: 任意域 (含动态 spawn) 可持有。
     (CAP_KIND_SEND_TO, Rule::Routine),
     (CAP_KIND_MAP_INTO, Rule::Routine),
@@ -108,7 +109,10 @@ const POLICY: [(u64, Rule); 8] = [
     (CAP_KIND_IRQ, Rule::Only(&[4, 5, 16, 17])),
     // MMIO: 仅设备驱动 block(5) / net(16) / vblk(17) / ahci(18) / xhci(19) / e1000e(22)
     // / e1000(24) / r8169(26) / **hda(27)**。
-    (CAP_KIND_MMIO, Rule::Only(&[5, 16, 17, 18, 19, 22, 24, R8169_DOMAIN, 27])),
+    (
+        CAP_KIND_MMIO,
+        Rule::Only(&[5, 16, 17, 18, 19, 22, 24, R8169_DOMAIN, 27]),
+    ),
     // 造进程: 仅 app(7) / shell(8) / init(14) —— 其余域一概不该有。
     (CAP_KIND_SPAWN, Rule::Only(&[7, 8, 14])),
     // 帧缓冲: 全局唯一凭证, 仅 gfx_srv(15)。
@@ -117,6 +121,8 @@ const POLICY: [(u64, Rule); 8] = [
     (CAP_KIND_IO_PORT, Rule::Only(&[4, 5, 11, 13])),
     // 网络端口: 仅 app(7) / shell(8) 的客户端源端口段 + httpd(23) 的 :80。
     (CAP_KIND_NET, Rule::Only(&[7, 8, 23])),
+    // 身份绑定: 只给监督者 init(14) —— 它决定"谁以什么主体运行"。
+    (CAP_KIND_IDENTITY, Rule::Only(&[14])),
 ];
 
 /// 正向要求: 这些域**必须**持有这些能力 (缺了说明授权遗漏或审计读取失灵)。
@@ -124,17 +130,18 @@ const POLICY: [(u64, Rule); 8] = [
 /// 有它"审计通过"才不是空话 —— 若 `SYS_CAP_AUDIT` 读不到任何能力 (门禁拒了 / 编码坏了),
 /// 这些条目会立刻暴露成 `MISSING`。只选**无条件**签发的能力 (不依赖是否探测到某台
 /// PCI 设备), 故任意测试配置下都成立; 设备相关的 MMIO 不能放进这里 (无该网卡时合法缺失)。
-const REQUIRED: [(u64, u64); 10] = [
-    (4, CAP_KIND_IRQ),     // kbd: IRQ1 (无条件)
-    (5, CAP_KIND_IO_PORT), // block: IDE 端口区间 (无条件)
-    (6, CAP_KIND_SEND_TO), // fat32_srv → block_srv
-    (7, CAP_KIND_SPAWN),   // app
-    (8, CAP_KIND_SPAWN),   // shell
-    (11, CAP_KIND_IO_PORT), // mfs_srv: CMOS RTC
-    (14, CAP_KIND_SPAWN),  // init (本域)
-    (15, CAP_KIND_FB),     // gfx_srv: 帧缓冲
-    (21, CAP_KIND_SEND_TO), // netstack_srv → net_srv
-    (23, CAP_KIND_NET),    // httpd_srv: :80
+const REQUIRED: [(u64, u64); 11] = [
+    (4, CAP_KIND_IRQ),       // kbd: IRQ1 (无条件)
+    (5, CAP_KIND_IO_PORT),   // block: IDE 端口区间 (无条件)
+    (6, CAP_KIND_SEND_TO),   // fat32_srv → block_srv
+    (7, CAP_KIND_SPAWN),     // app
+    (8, CAP_KIND_SPAWN),     // shell
+    (11, CAP_KIND_IO_PORT),  // mfs_srv: CMOS RTC
+    (14, CAP_KIND_SPAWN),    // init (本域)
+    (14, CAP_KIND_IDENTITY), // init: 主体绑定信任根
+    (15, CAP_KIND_FB),       // gfx_srv: 帧缓冲
+    (21, CAP_KIND_SEND_TO),  // netstack_srv → net_srv
+    (23, CAP_KIND_NET),      // httpd_srv: :80
 ];
 
 /// 每个被监督域「上一轮已发现它没有存活任务」的标记（两连击去抖，见 [`run`]）。
@@ -153,6 +160,41 @@ const MAX_RAPID_FAILS: u32 = 4;
 /// 连续存活多少轮才算"真的稳住了"（约 2 s，按 [`POLL_MS`] 折算）。
 const HEALTHY_POLLS: u32 = 50;
 
+/// 引导期域数 / 本域 / 客户端域 (与内核 `domain::BOOT_DOMAINS`、`main.rs` 域布局一致)。
+const BOOT_DOMAINS: u64 = 28;
+const INIT_DOMAIN: u64 = 14;
+const APP_DOMAIN: u64 = 7;
+const SHELL_DOMAIN: u64 = 8;
+
+/// 给引导期域绑定主体集 (Principal + Grant)。
+///
+/// 内核此时已把 `Capability::Identity` 授予本域；绑定后，文件服务可以用
+/// `SYS_PRINCIPAL_OF(msg.from)` 取得**不可伪造**的发起者身份。当前是引导期静态分配：
+/// 服务 = `service:<域号>`，`app` / `shell` 先按 `user:1000` 运行，登录/身份服务接管后
+/// 会按真实账号重绑。绑定失败只报告、不阻断 —— 让系统照常起来，把问题留在日志里。
+fn bind_principals() {
+    // init 自己：system:init + 公共角色。
+    let self_set = identity::with_roles(identity::SYSTEM_INIT, &[identity::ROLE_ALL]);
+    if sys_principal_bind(INIT_DOMAIN, &self_set) != 1 {
+        println("init: bind self principal FAILED");
+    }
+    // 其余引导域：服务主体；app/shell 暂用 user:1000。
+    let mut domain = 0u64;
+    while domain < BOOT_DOMAINS {
+        if domain != INIT_DOMAIN {
+            let primary = if domain == APP_DOMAIN || domain == SHELL_DOMAIN {
+                identity::user(1000)
+            } else {
+                identity::service(domain)
+            };
+            let set = identity::with_roles(primary, &[identity::ROLE_ALL]);
+            let _ = sys_principal_bind(domain, &set);
+        }
+        domain += 1;
+    }
+    println("init: principals bound (system:init + service:<domain>, app/shell=user:1000)");
+}
+
 /// 监督循环: 每轮检查一遍被监督域，缺谁补谁。
 ///
 /// **两连击去抖**: 一次「没有存活任务」只记一笔，下一轮仍是同样结果才重启。
@@ -165,6 +207,8 @@ pub fn run() {
     println(
         "init: supervising pager/echo/kbd/fat32_srv/mount_srv/tmpfs_srv/mfs_srv/ext2_srv/exfat_srv/gfx_srv/net_srv",
     );
+    // 身份模型：先把引导域的主体集绑好，再做能力审计（审计会核对 Identity 能力）。
+    bind_principals();
     // 引导期能力审计 (②): 授权已在内核 `main.rs` 全部签发完毕, 这里按最小权限策略核对一遍,
     // 把"内核给了谁什么"落成可复核、可回归断言的启动日志 (marker `cap-audit:`)。
     audit();

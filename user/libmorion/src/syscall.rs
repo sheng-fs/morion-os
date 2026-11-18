@@ -128,6 +128,12 @@ pub const SYS_CRED: u64 = 67;
 /// 调用域须持有该设备 BAR 的 `Mmio` 能力；成功时内核把 BAR 映射进本域并把已授权 DMA 块
 /// 绑到独立 IOMMU 上下文。见 [`sys_enclave_map`]。
 pub const SYS_ENCLAVE_MAP: u64 = 68;
+/// 读本域**主体集合**（PrincipalSet）：`a1` = 缓冲 (4 × u64)。
+pub const SYS_PRINCIPAL_INFO: u64 = 70;
+/// 绑定目标域的主体集合：`a1` = 域号、`a2` = 缓冲 (4 × u64)，需 `Capability::Identity`。
+pub const SYS_PRINCIPAL_BIND: u64 = 71;
+/// 查询指定域的主体集合：`a1` = 域号、`a2` = 缓冲 (4 × u64)，需 `Capability::Identity`。
+pub const SYS_PRINCIPAL_OF: u64 = 72;
 /// 读一台 PCI 设备记录 (Phase 0 / P0.3): `a1` = 索引、`a2` = 缓冲 (3 个 u64)。
 pub const SYS_PCI_INFO: u64 = 60;
 /// ACPI S5 软关机 (真机 P0): 无参; 需 `Capability::Spawn`。
@@ -341,6 +347,35 @@ pub fn sys_enclave_map(device: u64, iova: u64, bytes: u64) -> Result<EnclaveWind
         Err(ret)
     } else {
         Ok(EnclaveWindow { iova: ret, bytes })
+    }
+}
+
+/// 读取本域主体集合（Principal + Grant）：返回 `[primary, role0, role1, role2]`。
+///
+/// 无能力门禁 —— 每个域只能查自己；别人查你要走 [`sys_principal_of`]（需 `Identity`）。
+pub fn sys_principal_info() -> Option<[u64; 4]> {
+    let mut set = [0u64; 4];
+    let ret = unsafe { syscall(SYS_PRINCIPAL_INFO, set.as_mut_ptr() as u64, 0, 0) };
+    if ret == 1 {
+        Some(set)
+    } else {
+        None
+    }
+}
+
+/// 绑定目标域的主体集合（登录会话 / 服务主体）：需 `Capability::Identity`。
+pub fn sys_principal_bind(domain: u64, set: &[u64; 4]) -> u64 {
+    unsafe { syscall(SYS_PRINCIPAL_BIND, domain, set.as_ptr() as u64, 0) }
+}
+
+/// 查询指定域的主体集合（文件服务按 IPC `msg.from` 取发起者）：需 `Capability::Identity`。
+pub fn sys_principal_of(domain: u64) -> Option<[u64; 4]> {
+    let mut set = [0u64; 4];
+    let ret = unsafe { syscall(SYS_PRINCIPAL_OF, domain, set.as_mut_ptr() as u64, 0) };
+    if ret == 1 {
+        Some(set)
+    } else {
+        None
     }
 }
 
@@ -590,6 +625,8 @@ pub const CAP_KIND_FB: u64 = 5;
 pub const CAP_KIND_IO_PORT: u64 = 6;
 /// `Net` (N6): `arg = (port_lo << 16) | port_hi`（闭区间）。
 pub const CAP_KIND_NET: u64 = 7;
+/// `Identity`: 绑定/查询域主体集，无参数（只授予 `init` / 身份服务）。
+pub const CAP_KIND_IDENTITY: u64 = 8;
 
 /// 「能力随 IPC 传递」: 把自己**持有**的能力委派给目标域 `to`, 成功返回 1。
 ///
