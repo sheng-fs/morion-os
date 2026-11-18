@@ -22,11 +22,15 @@
 
 pub mod device;
 pub mod driver;
+pub mod event;
+pub mod manifest;
 pub mod ops;
 pub mod registry;
 
 pub use device::{Class, DeviceInfo, DriverError, Transport};
 pub use driver::Driver;
+pub use event::{DeviceEvent, DeviceEventQueue};
+pub use manifest::{DriverManifest, ManifestAdmission, DRIVER_ABI_VERSION};
 pub use ops::{
     AudioFormat, AudioOps, BssEntry, FirmwareLoader, InputEvent, InputOps, LinkState, MacAddr,
     Security, Ssid, WlanOps,

@@ -85,6 +85,49 @@ fn registry_prefers_higher_priority() {
 }
 
 #[test]
+fn manifest_admission_requires_exact_abi() {
+    let m = crate::DriverManifest::new("kbd", Class::Input, 20, 0, 0);
+    assert_eq!(m.abi_version, crate::DRIVER_ABI_VERSION);
+    assert_eq!(
+        m.admit(crate::DRIVER_ABI_VERSION),
+        crate::ManifestAdmission::Accepted
+    );
+    assert_eq!(
+        m.admit(crate::DRIVER_ABI_VERSION + 1),
+        crate::ManifestAdmission::AbiMismatch {
+            driver: crate::DRIVER_ABI_VERSION,
+            host: crate::DRIVER_ABI_VERSION + 1,
+        }
+    );
+}
+
+#[test]
+fn manifest_builds_resolvable_descriptor() {
+    let m = crate::DriverManifest::new("hda-vendor", Class::Audio, 50, 0x8086, 0x293E);
+    let mut reg: Registry<4> = Registry::new();
+    reg.register(m.descriptor(any_pci)).unwrap();
+    let dev = DeviceInfo::pci(0, 31, 3, 0x8086, 0x293E, 0x04, 0x03, 0x00, 0, 0);
+    assert_eq!(reg.resolve(Class::Audio, &dev).unwrap().id, "hda-vendor");
+}
+
+#[test]
+fn device_event_queue_is_fifo_and_keeps_latest_on_overflow() {
+    let a = DeviceInfo::ps2();
+    let b = DeviceInfo::pci(0, 2, 0, 0x1AF4, 0x1000, 0x02, 0x00, 0x00, 0, 0);
+    let mut q: crate::DeviceEventQueue<2> = crate::DeviceEventQueue::new();
+    assert!(q.is_empty());
+    q.push(crate::DeviceEvent::Added(a));
+    q.push(crate::DeviceEvent::Removed(a));
+    assert_eq!(q.len(), 2);
+    // 溢出: 丢弃最旧的 Added(a)，保留 Removed(a) + Added(b)。
+    q.push(crate::DeviceEvent::Added(b));
+    assert_eq!(q.len(), 2);
+    assert_eq!(q.pop(), Some(crate::DeviceEvent::Removed(a)));
+    assert_eq!(q.pop(), Some(crate::DeviceEvent::Added(b)));
+    assert!(q.pop().is_none());
+}
+
+#[test]
 fn registry_tie_later_wins() {
     let mut reg: Registry<4> = Registry::new();
     for id in ["first", "second"] {
