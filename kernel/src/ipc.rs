@@ -96,12 +96,7 @@ fn make_message(from: u64, to: u64, tag: u64, payload: &[u8]) -> Message {
 /// `to` 越界 (域表没有这一行) 一律失败 —— 不能用 `boxes[to]` 直接索引, 否则
 /// 用户可控的域号会变成内核 panic (DoS)。`respect_cap` 为 true 时遵守邮箱容量上限;
 /// `call`/`reply` 走 false (回复路径不能因为队列满而丢弃)。
-fn push_message(
-    boxes: &mut [VecDeque<Message>],
-    to: u64,
-    msg: Message,
-    respect_cap: bool,
-) -> bool {
+fn push_message(boxes: &mut [VecDeque<Message>], to: u64, msg: Message, respect_cap: bool) -> bool {
     let Some(mbox) = boxes.get_mut(to as usize) else {
         return false;
     };
@@ -382,10 +377,18 @@ mod tests {
     fn push_respects_capacity_for_send_only() {
         let mut boxes = local_boxes(1);
         for i in 0..MAILBOX_CAP {
-            assert!(push_message(&mut boxes, 0, make_message(1, 0, i as u64, &[]), true));
+            assert!(push_message(
+                &mut boxes,
+                0,
+                make_message(1, 0, i as u64, &[]),
+                true
+            ));
         }
         let full = make_message(1, 0, 0xFF, &[]);
-        assert!(!push_message(&mut boxes, 0, full, true), "满队列应拒绝 send");
+        assert!(
+            !push_message(&mut boxes, 0, full, true),
+            "满队列应拒绝 send"
+        );
         assert!(
             push_message(&mut boxes, 0, full, false),
             "回复路径不受容量上限约束"

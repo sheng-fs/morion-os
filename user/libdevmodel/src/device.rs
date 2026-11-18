@@ -102,7 +102,10 @@ impl DeviceInfo {
     /// I2C-HID 设备。
     pub const fn i2c_hid(controller: u8, address: u8) -> Self {
         Self {
-            transport: Transport::I2cHid { controller, address },
+            transport: Transport::I2cHid {
+                controller,
+                address,
+            },
             bus: 0,
             device: 0,
             function: 0,

@@ -242,9 +242,23 @@ pub fn discover_codec<I: HdaIo>(
     } else {
         // 严格模式只接受「Pin Capabilities 报告输出能力」的 pin；找不到时放宽一次 ——
         // 少数 codec（含 QEMU `hda-duplex`）不报 `AC_PINCAP_OUT`，但 pin 实际可输出。
-        let mut best = pick_pin(io, address, &pins[..pin_count], &dacs[..dac_count], quirks, true)?;
+        let mut best = pick_pin(
+            io,
+            address,
+            &pins[..pin_count],
+            &dacs[..dac_count],
+            quirks,
+            true,
+        )?;
         if best.is_none() {
-            best = pick_pin(io, address, &pins[..pin_count], &dacs[..dac_count], quirks, false)?;
+            best = pick_pin(
+                io,
+                address,
+                &pins[..pin_count],
+                &dacs[..dac_count],
+                quirks,
+                false,
+            )?;
         }
         match best {
             Some((_, pin, caps, cfg, dac)) => {

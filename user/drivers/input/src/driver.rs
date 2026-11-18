@@ -17,7 +17,9 @@ use crate::i2c_hid::{
     I2cHidTransport, TouchpadMode, HID_DESC_LEN, MAX_INPUT_LEN, MAX_REPORT_DESCRIPTOR,
     REG_HID_DESCRIPTOR, REG_INPUT, REG_POWER,
 };
-use crate::ps2::{self, PacketEvents, Ps2MouseDecoder, Ps2MouseKind, Ps2Port, MAX_EVENTS_PER_PACKET};
+use crate::ps2::{
+    self, PacketEvents, Ps2MouseDecoder, Ps2MouseKind, Ps2Port, MAX_EVENTS_PER_PACKET,
+};
 
 /// 默认事件队列容量。
 pub const DEFAULT_QUEUE: usize = 32;

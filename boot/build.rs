@@ -96,7 +96,10 @@ fn main() {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    println!("cargo:rustc-env=MORION_BUILD_ID={git_hash} {}", chrono_now());
+    println!(
+        "cargo:rustc-env=MORION_BUILD_ID={git_hash} {}",
+        chrono_now()
+    );
 
     // ============================================================
     // 3. 生成版本信息

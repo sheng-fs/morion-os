@@ -15,7 +15,18 @@ fn any_pci(dev: &DeviceInfo) -> bool {
 
 #[test]
 fn pci_bdf_and_class_match() {
-    let dev = DeviceInfo::pci(0, 31, 3, 0x8086, 0x293E, 0x04, 0x03, 0x00, 0xFEBF_0000, 0x4000);
+    let dev = DeviceInfo::pci(
+        0,
+        31,
+        3,
+        0x8086,
+        0x293E,
+        0x04,
+        0x03,
+        0x00,
+        0xFEBF_0000,
+        0x4000,
+    );
     assert_eq!(dev.bdf(), (31 << 3) | 3);
     assert!(dev.is_pci());
     assert!(dev.matches_class(0x04, 0x03));

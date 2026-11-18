@@ -25,28 +25,104 @@ pub struct ControllerChip {
 /// 已知的 HDA 控制器（PCI 设备）。
 pub const CONTROLLERS: &[ControllerChip] = &[
     // ---- Intel ICH / PCH ----
-    ControllerChip { vendor_id: 0x8086, device_id: 0x2668, name: "Intel ICH6 HDA" },
-    ControllerChip { vendor_id: 0x8086, device_id: 0x27D8, name: "Intel ICH7 HDA" },
-    ControllerChip { vendor_id: 0x8086, device_id: 0x284B, name: "Intel ICH8 HDA" },
-    ControllerChip { vendor_id: 0x8086, device_id: 0x293E, name: "Intel ICH9 HDA" },
-    ControllerChip { vendor_id: 0x8086, device_id: 0x3A3E, name: "Intel ICH10 HDA" },
-    ControllerChip { vendor_id: 0x8086, device_id: 0x3B56, name: "Intel 5 Series HDA" },
-    ControllerChip { vendor_id: 0x8086, device_id: 0x1C20, name: "Intel 6 Series HDA" },
-    ControllerChip { vendor_id: 0x8086, device_id: 0x1E20, name: "Intel 7 Series HDA" },
-    ControllerChip { vendor_id: 0x8086, device_id: 0x8C20, name: "Intel 8 Series HDA" },
-    ControllerChip { vendor_id: 0x8086, device_id: 0x9C20, name: "Intel 9 Series HDA" },
-    ControllerChip { vendor_id: 0x8086, device_id: 0xA170, name: "Intel 100 Series HDA" },
-    ControllerChip { vendor_id: 0x8086, device_id: 0xA348, name: "Intel 300 Series HDA" },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0x2668,
+        name: "Intel ICH6 HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0x27D8,
+        name: "Intel ICH7 HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0x284B,
+        name: "Intel ICH8 HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0x293E,
+        name: "Intel ICH9 HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0x3A3E,
+        name: "Intel ICH10 HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0x3B56,
+        name: "Intel 5 Series HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0x1C20,
+        name: "Intel 6 Series HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0x1E20,
+        name: "Intel 7 Series HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0x8C20,
+        name: "Intel 8 Series HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0x9C20,
+        name: "Intel 9 Series HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0xA170,
+        name: "Intel 100 Series HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x8086,
+        device_id: 0xA348,
+        name: "Intel 300 Series HDA",
+    },
     // ---- AMD FCH / Hudson ----
-    ControllerChip { vendor_id: 0x1002, device_id: 0x4383, name: "AMD SB600 HDA" },
-    ControllerChip { vendor_id: 0x1002, device_id: 0x780D, name: "AMD FCH HDA" },
-    ControllerChip { vendor_id: 0x1002, device_id: 0x15E3, name: "AMD Family 17h HDA" },
+    ControllerChip {
+        vendor_id: 0x1002,
+        device_id: 0x4383,
+        name: "AMD SB600 HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x1002,
+        device_id: 0x780D,
+        name: "AMD FCH HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x1002,
+        device_id: 0x15E3,
+        name: "AMD Family 17h HDA",
+    },
     // ---- NVIDIA MCP ----
-    ControllerChip { vendor_id: 0x10DE, device_id: 0x0BE2, name: "NVIDIA MCP79 HDA" },
-    ControllerChip { vendor_id: 0x10DE, device_id: 0x0D07, name: "NVIDIA MCP89 HDA" },
+    ControllerChip {
+        vendor_id: 0x10DE,
+        device_id: 0x0BE2,
+        name: "NVIDIA MCP79 HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x10DE,
+        device_id: 0x0D07,
+        name: "NVIDIA MCP89 HDA",
+    },
     // ---- VIA / SiS ----
-    ControllerChip { vendor_id: 0x1106, device_id: 0x3288, name: "VIA VT8237 HDA" },
-    ControllerChip { vendor_id: 0x1039, device_id: 0x7502, name: "SiS 966 HDA" },
+    ControllerChip {
+        vendor_id: 0x1106,
+        device_id: 0x3288,
+        name: "VIA VT8237 HDA",
+    },
+    ControllerChip {
+        vendor_id: 0x1039,
+        device_id: 0x7502,
+        name: "SiS 966 HDA",
+    },
 ];
 
 /// 一条 codec 条目（`vendor_id` 为 codec 厂商，`device_id` 为型号）。
@@ -67,37 +143,167 @@ const HDMI_QUIRKS: CodecQuirks = CodecQuirks {
 /// 已知 codec 型号（精确匹配）。
 pub const CODECS: &[CodecChip] = &[
     // ---- Realtek ALC ----
-    CodecChip { vendor_id: 0x10EC, device_id: 0x0256, name: "Realtek ALC256", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x10EC, device_id: 0x0269, name: "Realtek ALC269", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x10EC, device_id: 0x0283, name: "Realtek ALC283", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x10EC, device_id: 0x0295, name: "Realtek ALC295", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x10EC, device_id: 0x0298, name: "Realtek ALC298", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x10EC, device_id: 0x0887, name: "Realtek ALC887", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x10EC, device_id: 0x0892, name: "Realtek ALC892", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x10EC, device_id: 0x0897, name: "Realtek ALC897", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x10EC, device_id: 0x0900, name: "Realtek ALC1150", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x10EC, device_id: 0x1220, name: "Realtek ALC1220", quirks: CodecQuirks::GENERIC },
+    CodecChip {
+        vendor_id: 0x10EC,
+        device_id: 0x0256,
+        name: "Realtek ALC256",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x10EC,
+        device_id: 0x0269,
+        name: "Realtek ALC269",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x10EC,
+        device_id: 0x0283,
+        name: "Realtek ALC283",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x10EC,
+        device_id: 0x0295,
+        name: "Realtek ALC295",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x10EC,
+        device_id: 0x0298,
+        name: "Realtek ALC298",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x10EC,
+        device_id: 0x0887,
+        name: "Realtek ALC887",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x10EC,
+        device_id: 0x0892,
+        name: "Realtek ALC892",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x10EC,
+        device_id: 0x0897,
+        name: "Realtek ALC897",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x10EC,
+        device_id: 0x0900,
+        name: "Realtek ALC1150",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x10EC,
+        device_id: 0x1220,
+        name: "Realtek ALC1220",
+        quirks: CodecQuirks::GENERIC,
+    },
     // ---- Conexant ----
-    CodecChip { vendor_id: 0x14F1, device_id: 0x506E, name: "Conexant CX20590", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x14F1, device_id: 0x5045, name: "Conexant CX20561", quirks: CodecQuirks::GENERIC },
+    CodecChip {
+        vendor_id: 0x14F1,
+        device_id: 0x506E,
+        name: "Conexant CX20590",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x14F1,
+        device_id: 0x5045,
+        name: "Conexant CX20561",
+        quirks: CodecQuirks::GENERIC,
+    },
     // ---- IDT / Sigmatel ----
-    CodecChip { vendor_id: 0x111D, device_id: 0x76E7, name: "IDT 92HD87", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x111D, device_id: 0x76DF, name: "IDT 92HD81", quirks: CodecQuirks::GENERIC },
+    CodecChip {
+        vendor_id: 0x111D,
+        device_id: 0x76E7,
+        name: "IDT 92HD87",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x111D,
+        device_id: 0x76DF,
+        name: "IDT 92HD81",
+        quirks: CodecQuirks::GENERIC,
+    },
     // ---- VIA / ADI / C-Media ----
-    CodecChip { vendor_id: 0x1106, device_id: 0x8446, name: "VIA VT1708S", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x11D4, device_id: 0x1889, name: "ADI AD1989A", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x13F6, device_id: 0x8168, name: "C-Media CMI9880", quirks: CodecQuirks::GENERIC },
+    CodecChip {
+        vendor_id: 0x1106,
+        device_id: 0x8446,
+        name: "VIA VT1708S",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x11D4,
+        device_id: 0x1889,
+        name: "ADI AD1989A",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x13F6,
+        device_id: 0x8168,
+        name: "C-Media CMI9880",
+        quirks: CodecQuirks::GENERIC,
+    },
     // ---- HDMI / DP 音频 codec ----
-    CodecChip { vendor_id: 0x8086, device_id: 0x2802, name: "Intel HDMI/DP Audio", quirks: HDMI_QUIRKS },
-    CodecChip { vendor_id: 0x8086, device_id: 0x2803, name: "Intel HDMI/DP Audio", quirks: HDMI_QUIRKS },
-    CodecChip { vendor_id: 0x1002, device_id: 0xAA01, name: "AMD HDMI/DP Audio", quirks: HDMI_QUIRKS },
-    CodecChip { vendor_id: 0x1002, device_id: 0xAA10, name: "AMD HDMI/DP Audio", quirks: HDMI_QUIRKS },
-    CodecChip { vendor_id: 0x10DE, device_id: 0x0001, name: "NVIDIA HDMI/DP Audio", quirks: HDMI_QUIRKS },
+    CodecChip {
+        vendor_id: 0x8086,
+        device_id: 0x2802,
+        name: "Intel HDMI/DP Audio",
+        quirks: HDMI_QUIRKS,
+    },
+    CodecChip {
+        vendor_id: 0x8086,
+        device_id: 0x2803,
+        name: "Intel HDMI/DP Audio",
+        quirks: HDMI_QUIRKS,
+    },
+    CodecChip {
+        vendor_id: 0x1002,
+        device_id: 0xAA01,
+        name: "AMD HDMI/DP Audio",
+        quirks: HDMI_QUIRKS,
+    },
+    CodecChip {
+        vendor_id: 0x1002,
+        device_id: 0xAA10,
+        name: "AMD HDMI/DP Audio",
+        quirks: HDMI_QUIRKS,
+    },
+    CodecChip {
+        vendor_id: 0x10DE,
+        device_id: 0x0001,
+        name: "NVIDIA HDMI/DP Audio",
+        quirks: HDMI_QUIRKS,
+    },
     // ---- 虚拟机 ----
-    CodecChip { vendor_id: 0x1AF4, device_id: 0x0011, name: "QEMU HDA output", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x1AF4, device_id: 0x0012, name: "QEMU HDA output (mixer)", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x1AF4, device_id: 0x0021, name: "QEMU HDA duplex", quirks: CodecQuirks::GENERIC },
-    CodecChip { vendor_id: 0x1AF4, device_id: 0x0022, name: "QEMU HDA duplex (mixer)", quirks: CodecQuirks::GENERIC },
+    CodecChip {
+        vendor_id: 0x1AF4,
+        device_id: 0x0011,
+        name: "QEMU HDA output",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x1AF4,
+        device_id: 0x0012,
+        name: "QEMU HDA output (mixer)",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x1AF4,
+        device_id: 0x0021,
+        name: "QEMU HDA duplex",
+        quirks: CodecQuirks::GENERIC,
+    },
+    CodecChip {
+        vendor_id: 0x1AF4,
+        device_id: 0x0022,
+        name: "QEMU HDA duplex (mixer)",
+        quirks: CodecQuirks::GENERIC,
+    },
 ];
 
 /// 厂商级默认 profile（型号未精确命中时使用）。
@@ -109,16 +315,56 @@ pub struct VendorProfile {
 }
 
 pub const VENDOR_PROFILES: &[VendorProfile] = &[
-    VendorProfile { vendor_id: 0x10EC, name: "Realtek ALC 系列", quirks: CodecQuirks::GENERIC },
-    VendorProfile { vendor_id: 0x14F1, name: "Conexant 系列", quirks: CodecQuirks::GENERIC },
-    VendorProfile { vendor_id: 0x111D, name: "IDT/Sigmatel 系列", quirks: CodecQuirks::GENERIC },
-    VendorProfile { vendor_id: 0x1106, name: "VIA 系列", quirks: CodecQuirks::GENERIC },
-    VendorProfile { vendor_id: 0x11D4, name: "Analog Devices 系列", quirks: CodecQuirks::GENERIC },
-    VendorProfile { vendor_id: 0x13F6, name: "C-Media 系列", quirks: CodecQuirks::GENERIC },
-    VendorProfile { vendor_id: 0x8086, name: "Intel HDMI/DP 系列", quirks: HDMI_QUIRKS },
-    VendorProfile { vendor_id: 0x1002, name: "AMD HDMI/DP 系列", quirks: HDMI_QUIRKS },
-    VendorProfile { vendor_id: 0x10DE, name: "NVIDIA HDMI/DP 系列", quirks: HDMI_QUIRKS },
-    VendorProfile { vendor_id: 0x1AF4, name: "QEMU 虚拟 codec", quirks: CodecQuirks::GENERIC },
+    VendorProfile {
+        vendor_id: 0x10EC,
+        name: "Realtek ALC 系列",
+        quirks: CodecQuirks::GENERIC,
+    },
+    VendorProfile {
+        vendor_id: 0x14F1,
+        name: "Conexant 系列",
+        quirks: CodecQuirks::GENERIC,
+    },
+    VendorProfile {
+        vendor_id: 0x111D,
+        name: "IDT/Sigmatel 系列",
+        quirks: CodecQuirks::GENERIC,
+    },
+    VendorProfile {
+        vendor_id: 0x1106,
+        name: "VIA 系列",
+        quirks: CodecQuirks::GENERIC,
+    },
+    VendorProfile {
+        vendor_id: 0x11D4,
+        name: "Analog Devices 系列",
+        quirks: CodecQuirks::GENERIC,
+    },
+    VendorProfile {
+        vendor_id: 0x13F6,
+        name: "C-Media 系列",
+        quirks: CodecQuirks::GENERIC,
+    },
+    VendorProfile {
+        vendor_id: 0x8086,
+        name: "Intel HDMI/DP 系列",
+        quirks: HDMI_QUIRKS,
+    },
+    VendorProfile {
+        vendor_id: 0x1002,
+        name: "AMD HDMI/DP 系列",
+        quirks: HDMI_QUIRKS,
+    },
+    VendorProfile {
+        vendor_id: 0x10DE,
+        name: "NVIDIA HDMI/DP 系列",
+        quirks: HDMI_QUIRKS,
+    },
+    VendorProfile {
+        vendor_id: 0x1AF4,
+        name: "QEMU 虚拟 codec",
+        quirks: CodecQuirks::GENERIC,
+    },
 ];
 
 /// 按 PCI VID:DID 查控制器名；不认识返回 `"未知 HDA 控制器"`。

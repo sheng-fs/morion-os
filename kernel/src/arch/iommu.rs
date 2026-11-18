@@ -992,7 +992,11 @@ pub fn register_device_range(
     if !map_range_into(top, aw, range) {
         crate::video::print("[WARN] VT-d: cannot map ");
         print_bdf(bus, dev, func);
-        crate::video::print(if is_dma { " dma range 0x" } else { " bar range 0x" });
+        crate::video::print(if is_dma {
+            " dma range 0x"
+        } else {
+            " bar range 0x"
+        });
         crate::video::print_hex(range.base);
         crate::video::println("; falling back to identity");
         let _ = fallback_to_identity("device window map failed");
@@ -2210,8 +2214,7 @@ fn amdvi_completion_wait(base: u64) -> bool {
         // DW0[31:3] = StoreAddress[31:3]，bit0 = store；DW1[19:0] = StoreAddress[51:32]，
         // DW1[31:28] = opcode；DW2/DW3 = StoreData。
         let lo = ((sem as u32) & !0x7) | 1;
-        let hi = (AMDVI_CMD_COMPLETION_WAIT << 28)
-            | (((sem >> 32) as u32) & 0xF_FFFF);
+        let hi = (AMDVI_CMD_COMPLETION_WAIT << 28) | (((sem >> 32) as u32) & 0xF_FFFF);
         amdvi_submit(base, [lo, hi, token as u32, (token >> 32) as u32]);
         let mut spins = 0u32;
         while spins < 2_000_000 {
@@ -2238,12 +2241,7 @@ fn amdvi_flush(base: u64, sid: u16) -> bool {
     // DW2 bit0 = S=1 表示失效该域**全部**页。
     amdvi_submit(
         base,
-        [
-            0,
-            (sid as u32) | (AMDVI_CMD_INVAL_IOMMU_PAGES << 28),
-            1,
-            0,
-        ],
+        [0, (sid as u32) | (AMDVI_CMD_INVAL_IOMMU_PAGES << 28), 1, 0],
     );
     amdvi_completion_wait(base)
 }
@@ -2254,7 +2252,9 @@ fn amdvi_flush(base: u64, sid: u16) -> bool {
 fn init_amdvi(devices: &[PciDevice], table: &[u8]) -> bool {
     let ivrs = parse_ivrs(table);
     if !ivrs.found {
-        crate::video::println("[WARN] AMD-Vi: malformed IVRS header/length, DMA remapping not enabled");
+        crate::video::println(
+            "[WARN] AMD-Vi: malformed IVRS header/length, DMA remapping not enabled",
+        );
         return false;
     }
     if !ivrs.checksum_ok {
@@ -2266,7 +2266,9 @@ fn init_amdvi(devices: &[PciDevice], table: &[u8]) -> bool {
         return false;
     }
     if devices.is_empty() {
-        crate::video::println("[WARN] AMD-Vi: no PCI devices enumerated, DMA remapping not enabled");
+        crate::video::println(
+            "[WARN] AMD-Vi: no PCI devices enumerated, DMA remapping not enabled",
+        );
         return false;
     }
 
@@ -2314,23 +2316,33 @@ fn init_amdvi(devices: &[PciDevice], table: &[u8]) -> bool {
     let entries = max_sid + 1;
     let dt_pages = (entries * AMDVI_DTE_BYTES).div_ceil(TABLE_BYTES);
     let Some(devtab) = alloc_zeroed_frames(dt_pages) else {
-        crate::video::println("[WARN] AMD-Vi: cannot allocate device table, DMA remapping not enabled");
+        crate::video::println(
+            "[WARN] AMD-Vi: cannot allocate device table, DMA remapping not enabled",
+        );
         return false;
     };
     let Some(empty_top) = alloc_zeroed_page() else {
-        crate::video::println("[WARN] AMD-Vi: cannot allocate empty page table, DMA remapping not enabled");
+        crate::video::println(
+            "[WARN] AMD-Vi: cannot allocate empty page table, DMA remapping not enabled",
+        );
         return false;
     };
     let Some(cmd_buf) = alloc_zeroed_frames(AMDVI_RING_BYTES / TABLE_BYTES) else {
-        crate::video::println("[WARN] AMD-Vi: cannot allocate command buffer, DMA remapping not enabled");
+        crate::video::println(
+            "[WARN] AMD-Vi: cannot allocate command buffer, DMA remapping not enabled",
+        );
         return false;
     };
     let Some(evt_buf) = alloc_zeroed_frames(AMDVI_RING_BYTES / TABLE_BYTES) else {
-        crate::video::println("[WARN] AMD-Vi: cannot allocate event log, DMA remapping not enabled");
+        crate::video::println(
+            "[WARN] AMD-Vi: cannot allocate event log, DMA remapping not enabled",
+        );
         return false;
     };
     let Some(sem) = alloc_zeroed_page() else {
-        crate::video::println("[WARN] AMD-Vi: cannot allocate completion semaphore, DMA remapping not enabled");
+        crate::video::println(
+            "[WARN] AMD-Vi: cannot allocate completion semaphore, DMA remapping not enabled",
+        );
         return false;
     };
 
@@ -2342,7 +2354,9 @@ fn init_amdvi(devices: &[PciDevice], table: &[u8]) -> bool {
     let target_top = if let Some(tid) = target_sid {
         TARGET_SID.store(tid, Ordering::Relaxed);
         let Some(top) = build_amdvi_ident_top(TARGET_WINDOW_LIMIT) else {
-            crate::video::println("[WARN] AMD-Vi: cannot allocate target page tables, DMA remapping not enabled");
+            crate::video::println(
+                "[WARN] AMD-Vi: cannot allocate target page tables, DMA remapping not enabled",
+            );
             return false;
         };
         TARGET_TOP.store(top, Ordering::Release);
@@ -2368,8 +2382,16 @@ fn init_amdvi(devices: &[PciDevice], table: &[u8]) -> bool {
     // 先把表地址写进寄存器，再打开三个使能位。
     unsafe {
         wr64(base, AMDVI_REG_DEV_TABLE, devtab | (dt_pages - 1));
-        wr64(base, AMDVI_REG_CMD_BASE, cmd_buf | (AMDVI_RING_SIZE_CODE << 56));
-        wr64(base, AMDVI_REG_EVT_BASE, evt_buf | (AMDVI_RING_SIZE_CODE << 56));
+        wr64(
+            base,
+            AMDVI_REG_CMD_BASE,
+            cmd_buf | (AMDVI_RING_SIZE_CODE << 56),
+        );
+        wr64(
+            base,
+            AMDVI_REG_EVT_BASE,
+            evt_buf | (AMDVI_RING_SIZE_CODE << 56),
+        );
         wr64(base, AMDVI_REG_CMD_HEAD, 0);
         wr64(base, AMDVI_REG_CMD_TAIL, 0);
         wr64(base, AMDVI_REG_EVT_HEAD, 0);
@@ -2475,7 +2497,11 @@ fn amdvi_register_device_range(
     if !amdvi_map_range_into(top, range) {
         crate::video::print("[WARN] AMD-Vi: cannot map ");
         print_bdf(bus, dev, func);
-        crate::video::print(if is_dma { " dma range 0x" } else { " bar range 0x" });
+        crate::video::print(if is_dma {
+            " dma range 0x"
+        } else {
+            " bar range 0x"
+        });
         crate::video::print_hex(range.base);
         crate::video::println("; device DMA stays denied");
         return false;
@@ -2960,8 +2986,14 @@ mod tests {
         assert_eq!(
             s.ranges,
             vec![
-                IvhdRange { start: 0x1234, end: 0x1234 },
-                IvhdRange { start: 0x0200, end: 0x02FF },
+                IvhdRange {
+                    start: 0x1234,
+                    end: 0x1234
+                },
+                IvhdRange {
+                    start: 0x0200,
+                    end: 0x02FF
+                },
             ]
         );
         // IVMD 排除区间被记录（页对齐）。
@@ -2969,7 +3001,10 @@ mod tests {
         assert_eq!(s.exclusion_count, 1);
         assert_eq!(
             s.exclusions,
-            vec![PhysRange { base: 0x1_0000, len: 0x3000 }]
+            vec![PhysRange {
+                base: 0x1_0000,
+                len: 0x3000
+            }]
         );
     }
 
@@ -2989,9 +3024,18 @@ mod tests {
         assert_eq!(
             s.ranges,
             vec![
-                IvhdRange { start: 0x0000, end: 0xFFFF },
-                IvhdRange { start: 0x0100, end: 0x0100 },
-                IvhdRange { start: 0x0200, end: 0x0200 },
+                IvhdRange {
+                    start: 0x0000,
+                    end: 0xFFFF
+                },
+                IvhdRange {
+                    start: 0x0100,
+                    end: 0x0100
+                },
+                IvhdRange {
+                    start: 0x0200,
+                    end: 0x0200
+                },
             ]
         );
         assert_eq!(s.ivmd_count, 0);

@@ -758,7 +758,10 @@ mod tests {
         );
         // 每次用不同的物理帧重复映射, 结果同样是错误, 且原映射保持不变。
         let second = PhysFrame::containing_address(PhysAddr::new(0x20_0000));
-        assert_eq!(install_leaf(&mut pt[0], second, flags), Err(MapError::AlreadyMapped));
+        assert_eq!(
+            install_leaf(&mut pt[0], second, flags),
+            Err(MapError::AlreadyMapped)
+        );
         assert_eq!(pt[0].addr().as_u64(), 0x10_0000, "原映射不得被覆盖");
 
         // 不同槽位仍可正常映射。
@@ -772,10 +775,7 @@ mod tests {
         let mut table = PageTable::new();
         let huge = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::HUGE_PAGE;
         table[3].set_addr(PhysAddr::new(0x40_0000), huge);
-        assert_eq!(
-            child_table_addr(&table[3]),
-            Err(MapError::ParentHugePage)
-        );
+        assert_eq!(child_table_addr(&table[3]), Err(MapError::ParentHugePage));
 
         // 普通表项正常返回下一级表地址。
         let mut table = PageTable::new();
