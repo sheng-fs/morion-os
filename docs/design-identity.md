@@ -1,8 +1,9 @@
 # 身份与授权模型：Principal + Grant
 
-> 状态：**已实现（P0–P4）**。MFS9 已替换 04b 的 uid/gid 过渡实现；原生 shell 不再提供
-> `chmod` / `chown`。本文是身份与授权的权威设计；[design-permissions.md](design-permissions.md)
-> 保留为 04b 的历史设计记录。
+> 状态：**已实现（P0–P5 + 对抗性安全探针）**。MFS9 已替换 04b 的 uid/gid 过渡实现；
+> 原生 shell 不再提供 `chmod` / `chown`。本文是身份与授权的权威设计；
+> [design-permissions.md](design-permissions.md) 保留为 04b 的历史设计记录，
+> 其中的 uid/gid/root 描述**不得**作为当前实现依据。
 >
 > 目标：放弃传统 UID/GID，把「身份」与「授权」都纳入能力模型；不引入 setuid、隐式 root、组解析。
 
@@ -13,7 +14,7 @@
 - 身份不可伪造：文件服务看到的发起者身份由**内核**填写，不信任消息里的自报字段。
 - 无隐式权威：不存在「uid 0 什么都能做」；`ADMIN` 是显式授予的权利。
 - 无组：用「角色主体」替代 gid，一个域可同时持有主主体与若干角色主体。
-- 可撤销、可审计：授权与撤销都是显式操作，且写入日志。
+- 可撤销、可审计：授权与撤销都是显式操作；`grants` 可查节点授权。独立的审计日志通道是后续项。
 - 性能不退化：属主快路径只做一次 `u64` 比较；打开时快照权利。
 
 **非目标（本阶段）**
@@ -39,14 +40,18 @@
 - `user`：登录用户（`user:jinjun`）。
 - `role`：角色（`role:audio`、`role:network`、`role:all`）。
 - `guest`：匿名会话，仅被授予 `/tmp` 等公共路径。
+- `compat`：**仅迁移期**的兼容人格（`compat:<old-uid>`），由 MFS8 迁移产生；
+  它是普通主体，没有 `uid 0` 特例，也没有隐式权威。
 
 ## 3. 安全性质
 
 1. **不可伪造**：`SYS_PRINCIPAL_OF(域)` 由内核读域表返回；IPC 消息本身不携带可信身份。
 2. **无环境权威**：没有 uid/gid 直通；`system:init` 的权威来自它持有的 `ADMIN` 授权。
 3. **最小权限**：新域的主体集为空，必须由 `init`/`auth` 通过 `SYS_PRINCIPAL_BIND` 显式绑定。
-4. **可撤销**：删除 grant 即撤销；`revoke --now` 通过节点 generation 使已打开的 fd 失效。
-5. **可审计**：每次 `bind` / `grant` / `revoke` 记录主体、目标、权利与调用域。
+4. **可撤销**：删除 grant 即撤销；已打开的 fd 保留打开时的权利快照（Unix 语义）。
+   “立即失效”的 `revoke --now`（节点 generation）是计划项，尚未实现。
+5. **可审计（部分）**：`grants` 可查节点上的授权条目；`bind/grant/revoke` 的独立
+   审计日志通道是后续项，当前只靠调用方与服务日志。
 6. **卷级操作不按路径放行**：快照 / 回滚 / GC / fsck / sync / mkfs / setprimary / 迁移 /
    用量查询统一要求「当前卷根目录 `ADMIN`」；未绑定域（回退 `guest`）在切换卷之前即被拒。
 7. **匿名 guest 无管理权威**：新建卷的根目录只给 `guest` 授 `TRAVERSE|READ`，
@@ -70,11 +75,16 @@ SYS_PRINCIPAL_OF(72)     rdi = 目标域, rsi = 用户缓冲(4 × u64)
     文件服务用它按 IPC 的 msg.from 取得发起者，而不是相信请求里的字段。
 ```
 
-- 新增无参能力 `Capability::Identity`（`CAP_KIND_IDENTITY = 8`）：
-  - `init`：绑定信任根（引导期给各域绑主体）；
-  - `mfs_srv`：**只读**查询发起者主体（`SYS_PRINCIPAL_OF`），不绑定任何域；
-  - `shell`：**过渡**的登录代理（`su`/`login` 时重绑本域主体）；`auth` 服务落地后收回。
-  - 除上述三者外不授予任何域；能力审计（`cap-audit`）把这三条列为正向要求。
+- 新增两张无参能力：`Capability::Identity`（只读，`CAP_KIND_IDENTITY = 8`）与
+  `Capability::IdentityBind`（绑定，`CAP_KIND_IDENTITY_BIND = 9`）：
+  - `init`：绑定信任根（引导期给各域绑主体），同时持只读 `Identity` 与写 `IdentityBind`；
+  - `mfs_srv` / `mount_srv` / `fat32_srv`：**只读**查询发起者主体
+    （`SYS_PRINCIPAL_OF`），不绑定任何域；
+  - `shell`：**过渡**的登录代理（`su`/`login` 时重绑本域主体），只持 `IdentityBind`；
+    `auth` 服务落地后收回。
+  - 能力审计（`cap-audit`）把以上持有点列为正向要求。
+  - `Identity` 只覆盖 `SYS_PRINCIPAL_OF`（读）；`SYS_PRINCIPAL_BIND`（写）需要另一张
+    `IdentityBind`。两者分离，只读服务拿不到绑定权。
 - `Domain` 增加 `principals: [u64; 4]`：
   - `create()` 置零；
   - `reset()`（原地重启）**保留**，服务重启后身份不变；
@@ -84,7 +94,8 @@ SYS_PRINCIPAL_OF(72)     rdi = 目标域, rsi = 用户缓冲(4 × u64)
 - **退役 `SYS_CRED(67)`**：号段保留但不再使用；用户态改用 70–72（shell 的 `su`/`login`
   已改用 `SYS_PRINCIPAL_BIND`）。
 - 引导期：`init` 自绑 `system:init`，按服务名绑 `service:<name>`；`app` / `shell`
-  暂绑 `user:1000` + `role:all`，登录后由 shell 重绑。不再有「引导域一律 root」。
+  暂绑 `user:<account-id>` + `role:all`（当前引导期用 `user:1000` 作为临时账号序号，
+  它不是 POSIX uid，`0` 没有特殊含义），登录后由 shell 重绑。不再有「引导域一律 root」。
 
 ## 5. MFS9 磁盘布局
 
@@ -156,11 +167,12 @@ MFS8 → MFS9 的修订号 +1；MFS8 卷**拒绝挂载**并提示迁移。
 1. MFS9 挂载时校验修订号；MFS8 卷返回明确错误，不写盘。mfs_srv 挂载失败后进入
    **只服务 `mfs.migrate` 的降级循环**（其它请求一律失败），迁移成功后继续正常启动。
 2. `mfs.migrate <vol>`（省略卷号 = 主卷）：
-   - `uid 0` → `system:root`（授 `ADMIN`）；
-   - `uid N` → `user:N`；
+   - `uid N` → `compat:N`（迁移期**兼容人格**）。它只是普通主体，迁移后要靠显式
+     grant 获得权利；**没有** `uid 0` 特例，也没有隐式 root；
    - 老 `mode` 的 owner 位 → 属主权利位（`r/w/x` + `DELETE` + `ADMIN`，目录再加 `CREATE`）；
    - group 位 → `role:<gid>` 的 grant，other 位 → `role:all` 的 grant；
-   - 根目录额外补 `role:all` 全部权利与 `guest` 的 `TRAVERSE|READ`（与新建卷一致）。
+   - 根目录补 `role:all` 的有限权利与 `guest` 的 `TRAVERSE|READ`（与新建卷一致）；
+   - 盘上原 `uid 0` 文件迁移后归 `compat:0`，管理员再按需 `grant` 给真实主体。
 3. 迁移是显式操作，失败可重试；不自动改写旧卷。迁移成功后超级块 magic/version
    变为 `MFS9`/9，普通挂载即可读。
 
@@ -201,7 +213,7 @@ MFS8 → MFS9 的修订号 +1；MFS8 卷**拒绝挂载**并提示迁移。
 - **`shell` 持有 `Identity`**：它目前是登录代理，能重绑本域主体（包括绑成 `system:init`）。
   信任边界因此包含 shell；`auth` 服务落地后应把绑定能力从 shell 收回。
 - **fd 权利是打开时快照**：`revoke` 后已打开的 fd 仍保留当时权利（Unix 语义）；需要立即
-  生效时由 `revoke --now`（节点 generation）使旧 fd 失效。
+  生效时要等计划中的 `revoke --now`（节点 generation）落地。
 - **快照回滚会恢复旧 GRANT_TABLE**：回滚是整卷恢复，授权表随快照一起回到过去；已撤销的
   授权可能"复活"。这是备份/恢复语义，且回滚已被卷管理门禁限定为根目录管理员。
 - 演进：主体集可扩展为可衰减的能力句柄（带 caveat 的 token），支持过期与路径前缀；

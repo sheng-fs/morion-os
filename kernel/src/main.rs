@@ -413,11 +413,15 @@ pub extern "C" fn kernel_main() -> ! {
     // 授权: fat32_srv 经 IPC 调 block_srv (SendTo) 并共享缓冲页 (MapInto)。
     cap::grant(fat32_domain, cap::Capability::SendTo(block_domain));
     cap::grant(fat32_domain, cap::Capability::MapInto(block_domain));
-    // 身份模型: MFS 服务按 `msg.from` 查主体集 (不可伪造), 需要只读的 `Identity` 门禁。
-    cap::grant(mfs_domain, cap::Capability::Identity);
+    // 身份模型: 文件/挂载服务按 `msg.from` 查主体集 (不可伪造), 只需要**只读**的
+    // `Identity`; 它们不能绑定任何域。`IdentityBind` 是单独的写能力, 只给
+    // init / shell (auth 落地后只给 auth)。
+    for d in [mfs_domain, fat32_domain, mount_domain] {
+        cap::grant(d, cap::Capability::Identity);
+    }
     // shell 目前兼作登录/切换代理: 认证成功后用 `SYS_PRINCIPAL_BIND` 重绑本域主体。
     // `auth` 服务落地后, 这张凭证会从 shell 收回并只授予 auth。
-    cap::grant(shell_domain, cap::Capability::Identity);
+    cap::grant(shell_domain, cap::Capability::IdentityBind);
     // 授权: app 经 IPC 调 fat32_srv 读文件 (阶段 C), 并共享结果页 (MapInto)。
     cap::grant(app_domain, cap::Capability::SendTo(fat32_domain));
     cap::grant(app_domain, cap::Capability::MapInto(fat32_domain));
@@ -469,8 +473,10 @@ pub extern "C" fn kernel_main() -> ! {
     // 经 mount_srv 解析路径 + 向 echo 发控制消息。它是唯一持有 `SYS_SPAWN_ELF_AT` 的域。
     cap::grant(init_domain, cap::Capability::Spawn);
     // 身份模型 (Principal + Grant): init 是主体绑定的信任根 —— 它给服务绑
-    // `service:<domain>`、给自己绑 `system:init`。只有持 `Identity` 的域能改别域主体。
+    // `service:<domain>`、给自己绑 `system:init`。它需要读 (`Identity`) 与写
+    // (`IdentityBind`) 两种能力；其它域最多拿到只读的那一种。
     cap::grant(init_domain, cap::Capability::Identity);
+    cap::grant(init_domain, cap::Capability::IdentityBind);
     cap::grant(init_domain, cap::Capability::SendTo(fat32_domain));
     cap::grant(init_domain, cap::Capability::MapInto(fat32_domain));
     cap::grant(init_domain, cap::Capability::SendTo(mount_domain));

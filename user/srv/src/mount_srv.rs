@@ -1,4 +1,5 @@
 use crate::common::*;
+use morion::identity;
 use morion::syscall::*;
 use morion::vfs;
 
@@ -26,18 +27,27 @@ const MOUNT_MAX: usize = 16;
 const MOUNT_PREFIX_MAX: usize = 24;
 /// 引导期长期服务域数 (与内核 `domain.rs` 的 `BOOT_DOMAINS` 对齐)。
 ///
-/// 仅作为 `SYS_CRED` 查询失败时的回退: `id < 本值` = 引导期服务域 (uid 0)。
-const MOUNT_BOOT_DOMAINS: u64 = 26;
+/// 只作为**引导早期**的回退: `init` 还没执行主体绑定时, 文件服务已经可能来挂载
+/// 额外卷 (`mfs_srv` 启动时就做)。那时按静态域号放行; 绑定完成后一律按主体判定。
+const MOUNT_BOOT_DOMAINS: u64 = 28;
 
-/// 请求者是否有权改全局命名空间 (只有 `uid 0` / 引导期服务域可以)。
+/// 请求者是否能改全局命名空间。
 ///
-/// 运行期新建域默认 `uid 1000`, 不能挂载 / 卸载 —— 否则任何应用都能把别人的路径
-/// 改道到自己的服务上 ("挂载点伪造")。
+/// 规则: 已绑定且**不是访客**的主体可以挂载/卸载。运行期新建域未绑定主体,
+/// 回退为 `guest`, 因此不能挂载 —— 否则任何应用都能把别人的路径改道到自己的
+/// 服务上 ("挂载点伪造")。引导早期 (init 尚未绑定) 只对静态引导域回退放行。
+/// 不用 uid/gid, 也不用隐式 root。
 fn mount_privileged(domain: u64) -> bool {
-    match sys_cred_of(domain) {
-        Some((uid, _)) => uid == 0,
-        None => domain < MOUNT_BOOT_DOMAINS,
+    if let Some(set) = sys_principal_of(domain) {
+        if set.iter().any(|&p| p != 0) {
+            return set
+                .iter()
+                .any(|&p| p != 0 && (p >> 56) != identity::CLASS_GUEST);
+        }
     }
+    // 全 0 / 查询失败 = 引导早期 (init 尚未绑定): 只放行静态引导域。
+    // 这段回退是必要的: shell 在绑主体之前就要把 tmpfs 挂到 `/etc`。
+    domain < MOUNT_BOOT_DOMAINS
 }
 
 /// 规范化挂载点前缀: 必须是绝对路径、`..` 在根处钳制、无 NUL/控制字符/超长分量。
@@ -315,7 +325,7 @@ pub fn run() {
                 sys_reply(r);
             }
             vfs::VFS_MOUNT_TAG => {
-                // 只有有权域 (uid 0 / 引导期服务域) 才能改全局命名空间。
+                // 只有有权域（已绑定且非 guest 的主体）才能改全局命名空间。
                 if !mount_privileged(msg.from) {
                     sys_reply(u64::MAX);
                     continue;

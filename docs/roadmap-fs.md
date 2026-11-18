@@ -1862,7 +1862,12 @@ mfs: refuse to mount: on-disk magic MFS7 (1296454455) != expected MFS8 (12964544
   **uid/gid 放进元数据 `+32` 保留区，不升 magic、不改布局**，`owner` 保留原义，与 01 的 magic 策略零冲突；
   新增 `MFS_E*` 错误码波段区分 `EACCES`/`EPERM`；能力（内核、对象可达性）在前，权限位（服务内、身份判定）在后且为最终权威。
 
-**04b 实现（已完成）**：
+**04b 实现（历史记录）**：
+
+> ⚠️ **已被 MFS9 / Principal + Grant 取代**：下面的 `uid/gid`、`root`、`chmod/chown`、
+> `MFS_CHOWN_TAG` 只用于理解迁移来源，**不是当前实现**。当前模型见
+> [design-identity.md](design-identity.md)：无 uid/gid、无隐式 root，权限由
+> `owner_principal + GRANT_TABLE` 判定。
 
 - **身份**：`mfs_srv` 内静态表按**发起域** `msg.from` 现算 `Cred` —— `id < BOOT_DOMAINS(19)`（引导期服务域）
   → `uid 0 / gid 0`；`id >= 19`（运行期新建域）→ `uid 1000 / gid 1000`。请求消息**不携带** uid/gid，

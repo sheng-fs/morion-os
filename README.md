@@ -43,7 +43,7 @@ The system has moved from design documents to a **microkernel prototype that boo
 |------|--------|-------|
 | Microkernel core | ✅ Working | Protection domains, sync/async IPC, preemptive scheduling (incl. **timeout-bounded blocking**), address spaces and demand paging, interrupt routing (PIC + **LAPIC/MSI-X**, incl. **blocking interrupt waits** and **multi-vector `wait_any`**), capability system (incl. **capability transfer over IPC**) |
 | Real-hardware boot / power | ✅ Working | The UEFI loader locates the boot disk from the boot volume's Device Path (`BootInfo` v5); the **`SAFE` variant exposes only block controllers on the boot-disk chain** (USB controllers are never filtered); shell `poweroff` uses ACPI S5 (FADT + DSDT `_S5`), `reboot` falls back i8042 → `0xCF9` → triple fault; a missing PS/2 controller is reported explicitly |
-| Syscall interface | ✅ 65 (IDs 0–72) | Kernel's complete ID table: [docs/dev-reference.md](./docs/dev-reference.md) §5; application-facing subset: [docs/app-dev-guide.md](./docs/app-dev-guide.md) §3. `SYS_CRED(67)` is retired; identity uses `SYS_PRINCIPAL_INFO/BIND/OF(70–72)` |
+| Syscall interface | ✅ 64 (IDs 0–72; 67 retired) | Kernel's complete ID table: [docs/dev-reference.md](./docs/dev-reference.md) §5; application-facing subset: [docs/app-dev-guide.md](./docs/app-dev-guide.md) §3. `SYS_CRED(67)` is retired (no handler); identity uses `SYS_PRINCIPAL_INFO/BIND/OF(70–72)` |
 | Capability security model | ✅ Working | Capability slots + **capability handles** (issued on open, checked before every I/O, revoked on close), zero capabilities by default; **handle transfer** (move) and **capability delegation** (copy, no amplification) at runtime over IPC — not everything must be statically granted at boot |
 | User-space drivers | ✅ Partial | Keyboard driver (IRQ1 / PS/2 presence probe + USB HID boot keyboard); block device service (NVMe driver, with IDE PIO fallback); **multi-controller xHCI** (up to 16 controllers, up to 2 devices per controller — USB storage + USB HID keyboard); network driver **`net_srv` (virtio-net, domain 16)** — the N2/N3 driver works (modern virtio bring-up: parse virtio caps / read MAC / build RX·TX virtqueues / `DRIVER_OK` / **MSI-X interrupt-driven RX**, and its self-initiated ARP request is answered by the gateway `NET1 … ARP reply OK`). **Generic device grant (D1)**: the kernel's `device.rs` hands out a `DeviceGrant` (BAR + contiguous DMA block + MSI-X parameters, no device semantics); the kernel **no longer contains NVMe-specific code** — queue layout and device protocol live in the driver domain; a driver can also parse its own device's PCI capabilities via `SYS_DEVICE_CONFIG_READ`, and the kernel maps the MSI-X table from a different BAR per `BIR`. **Generic driver family**: `libdevmodel` defines the `Driver` contract plus `AudioOps` / `InputOps` / `WlanOps` and an override registry, so a vendor driver can replace the generic implementation; `hda_srv` (domain 27: generic Intel/AMD HDA controller, CORB/RIRB, codec discovery, PCM playback, 26 codec / 19 controller chip tables), PS/2 mouse + I2C-HID touchpad inside `kbd`, and the WLAN station model with a 24-chip PCI table (`wifi_srv` still has no radio). The real-hardware NIC `r8169_srv` (domain 26) is wired in as well |
 | User-space filesystems | ✅ Partial | original **MorionFS v9** (COW + snapshots + free bitmap/space reclaim + indirect blocks for large files + variable-length dirents/long names + inode-number indirection layer/hard links/symlinks + **per-volume-geometry formatting** + **explicit `mkfs.mfs`, multi-volume and primary-volume switching** + **Principal/Grant identity model** (owner principal + volume-level grant table, no uid/gid) + `mfs.migrate` from MFS8; capacity ≈127 GiB), FAT32 (incl. VFAT long names), tmpfs, ext2 (**read + limited write**: `CREAT/WRITE/UNLINK`), exFAT (read + write, large and high-cluster-count volumes) |
@@ -137,7 +137,7 @@ Blast radius is hardware-locked to the enclave's resource bounds.
 
 - Capabilities as the sole access credential, no UID/GID dependency
 - New processes start with zero capabilities, explicitly granted by the parent
-- POSIX permission APIs (`chmod`/`chown`) translated to capability operations by libc
+- POSIX permission APIs (`chmod`/`chown`) translated to `grant`/`revoke` by libc (future compatibility layer)
 - Security policy interpreted by user-space policy engine, supports dynamic updates
 
 ### User-Space Services
@@ -355,7 +355,7 @@ The project is a Rust workspace (root `Cargo.toml`) currently containing the `bo
 - [x] **MorionFS v2 format finalized + space reclaim / GC** (free bitmap + mark & sweep)
 - [x] **MorionFS large files** (`MFS3`: indirect blocks, breaking the old ≈4 MiB limit)
 - [x] **MorionFS directories & long names** (`MFS4`: variable-length dirents + extension blocks, names ≤255 bytes)
-- [x] **MorionFS node metadata** (`MFS5`: timestamps / permissions / owner / link count, `rename` / `truncate` / `chmod`)
+- [x] **MorionFS node metadata** (`MFS5`: timestamps / rights / owner / link count, `rename` / `truncate`; `chmod`/`chown` removed in MFS9)
 - [x] **MorionFS inode-number indirection + hard links** (`MFS6`)
 - [x] **MorionFS symlinks** (`MFSL`: path resolution with following + loop protection, `readlink` / `lstat` / `ln -s`)
 - [x] **MorionFS per-volume-geometry formatting** (**M7**)

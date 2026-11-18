@@ -2697,7 +2697,7 @@ fn mfs_format() -> bool {
     let buf = mfs_a();
     zero_bytes(buf, MFS_BLOCK);
     mfs_dir_init_empty(buf);
-    mfs_init_meta(buf, true, MFS_FTYPE_DIR, identity::SYSTEM_ROOT, MFS_R_ALL);
+    mfs_init_meta(buf, true, MFS_FTYPE_DIR, identity::SYSTEM_VOLUME, MFS_R_ALL);
     let root = match mfs_commit(buf, MFS_MAGIC_DIR) {
         Some(b) => b,
         None => return false,
@@ -5244,11 +5244,9 @@ fn mfs_migrate_node(ino: u32, blk: u32) -> bool {
     let old_mode = read_u16(mfs_at(a, meta + MFS_META_RIGHTS));
     let uid = read_u16(mfs_at(a, meta + MFS_META_PRINCIPAL));
     let gid = read_u16(mfs_at(a, meta + MFS_META_PRINCIPAL + 2));
-    let principal = if uid == 0 {
-        identity::SYSTEM_ROOT
-    } else {
-        identity::user(uid as u64)
-    };
+    // MFS8 的 uid 只是**迁移输入**：映射成普通兼容人格 `compat:<uid>`，不再有
+    // `uid 0 → root` 的特例；迁移后要访问就靠显式 grant。
+    let principal = identity::compat(uid as u64);
     let rights = mfs_migrate_owner_rights(old_mode, is_dir);
     write_u16(
         mfs_atm(a, meta + MFS_META_RIGHTS),

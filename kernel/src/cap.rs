@@ -46,12 +46,17 @@ pub enum Capability {
     /// 无参数 —— 该能力本身就是"可以造进程"这张凭证。与其它能力一样默认不授予,
     /// 由信任方显式给（引导期给 shell / 自测域）。
     Spawn,
-    /// 绑定/查询域主体集的能力（`SYS_PRINCIPAL_BIND` / `SYS_PRINCIPAL_OF`）。
+    /// **只读**查询域主体集的能力（`SYS_PRINCIPAL_OF`）。
     ///
-    /// 无参数。只授予身份服务与监督者 `init` —— 它决定"谁以什么主体运行"，
-    /// 是 `Principal + Grant` 身份模型的信任根。普通域只能查自己
-    /// (`SYS_PRINCIPAL_INFO`)，不能改别人。
+    /// 无参数。文件服务按 IPC 的 `msg.from` 查发起者主体；普通域只能查自己
+    /// (`SYS_PRINCIPAL_INFO`)。它不能绑定任何域。
     Identity,
+    /// 绑定域主体集的能力（`SYS_PRINCIPAL_BIND`）。
+    ///
+    /// 无参数。只授予监督者 `init` 与身份服务（`auth`）；`shell` 在 `auth`
+    /// 落地前只持有它来重绑**自己**。`mfs_srv` / `mount_srv` / `fat32_srv`
+    /// 只需要只读的 [`Capability::Identity`]，不持有本能力。
+    IdentityBind,
 }
 
 /// 每域能力槽数量。
@@ -91,8 +96,10 @@ pub const CAP_KIND_FB: u64 = 5;
 pub const CAP_KIND_IO_PORT: u64 = 6;
 /// `Net` (N6): 与 `IoPort` 同型, `arg = (port_lo << 16) | port_hi`（闭区间）。
 pub const CAP_KIND_NET: u64 = 7;
-/// `Identity`: 绑定/查询域主体集 (`SYS_PRINCIPAL_BIND` / `SYS_PRINCIPAL_OF`)，无参数。
+/// `Identity`: **只读**查询域主体集 (`SYS_PRINCIPAL_OF`)，无参数。
 pub const CAP_KIND_IDENTITY: u64 = 8;
+/// `IdentityBind`: 绑定域主体集 (`SYS_PRINCIPAL_BIND`)，无参数。
+pub const CAP_KIND_IDENTITY_BIND: u64 = 9;
 
 /// 把 `SYS_CAP_SEND` 的 `(kind, arg)` 解码成 `Capability`; 未知 `kind` 或
 /// `arg` 越界返回 `None`。
@@ -109,6 +116,7 @@ pub fn decode(kind: u64, arg: u64) -> Option<Capability> {
         CAP_KIND_SPAWN => Some(Capability::Spawn),
         CAP_KIND_FB => Some(Capability::Fb),
         CAP_KIND_IDENTITY => Some(Capability::Identity),
+        CAP_KIND_IDENTITY_BIND => Some(Capability::IdentityBind),
         // `IoPort`: `(base << 16) | len`。要求 len != 0、base/len 各占 16 位，
         // 且 `base + len <= 0x1_0000`（区间不越过端口空间末尾，否则永远匹配不上）。
         CAP_KIND_IO_PORT if arg >> 32 == 0 && arg & 0xFFFF != 0 => {
@@ -148,6 +156,7 @@ pub fn pack_audit(cap: Capability) -> u64 {
         Capability::Spawn => (CAP_KIND_SPAWN, 0),
         Capability::Fb => (CAP_KIND_FB, 0),
         Capability::Identity => (CAP_KIND_IDENTITY, 0),
+        Capability::IdentityBind => (CAP_KIND_IDENTITY_BIND, 0),
         Capability::IoPort(base, len) => (CAP_KIND_IO_PORT, ((base as u64) << 16) | len as u64),
         Capability::Net(lo, hi) => (CAP_KIND_NET, ((lo as u64) << 16) | hi as u64),
     };
@@ -681,10 +690,15 @@ mod tests {
             pack_audit(Capability::IoPort(0x1F0, 8)),
             (7 << 56) | (0x1F0 << 16) | 8
         );
-        // 身份绑定能力 (Principal + Grant): 无参数, kind = 8。
+        // 身份能力 (Principal + Grant): 无参数; 读 kind = 8, 写 kind = 9。
         assert_eq!(pack_audit(Capability::Identity), 9 << 56);
+        assert_eq!(pack_audit(Capability::IdentityBind), 10 << 56);
         assert_eq!(decode(CAP_KIND_IDENTITY, 0), Some(Capability::Identity));
         assert_eq!(decode(CAP_KIND_IDENTITY, 123), Some(Capability::Identity));
+        assert_eq!(
+            decode(CAP_KIND_IDENTITY_BIND, 0),
+            Some(Capability::IdentityBind)
+        );
 
         // 解出 `种类 + 1` 与参数后应能还原 (与 `decode` 的 `IoPort` 编码一致)。
         let packed = pack_audit(Capability::IoPort(0x70, 2));

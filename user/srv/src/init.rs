@@ -94,13 +94,13 @@ enum Rule {
 
 /// 最小权限策略 (② 能力审计): **按种类**登记规则; 未登记的种类一律拒绝。
 ///
-/// 覆盖内核当前全部 9 种能力 (`CAP_KIND_SEND_TO/MAP_INTO/IRQ/MMIO/SPAWN/FB/IO_PORT/NET/IDENTITY`)。
+/// 覆盖内核当前全部 10 种能力 (`CAP_KIND_SEND_TO/MAP_INTO/IRQ/MMIO/SPAWN/FB/IO_PORT/NET/IDENTITY/IDENTITY_BIND`)。
 /// 今后新增能力种类而这里没登记时, `holder_allowed` 的兜底分支会把它判成违规 ——
 /// 不会再像旧策略那样"白名单外的种类默认放行"。
 ///
 /// 判据来源: 内核 `main.rs` / `device.rs` 引导期 `cap::grant` 的实际签发
 /// (域号见 `main.rs` 的域布局注释)。
-const POLICY: [(u64, Rule); 9] = [
+const POLICY: [(u64, Rule); 10] = [
     // 常规流通能力: 任意域 (含动态 spawn) 可持有。
     (CAP_KIND_SEND_TO, Rule::Routine),
     (CAP_KIND_MAP_INTO, Rule::Routine),
@@ -121,9 +121,12 @@ const POLICY: [(u64, Rule); 9] = [
     (CAP_KIND_IO_PORT, Rule::Only(&[4, 5, 11, 13])),
     // 网络端口: 仅 app(7) / shell(8) 的客户端源端口段 + httpd(23) 的 :80。
     (CAP_KIND_NET, Rule::Only(&[7, 8, 23])),
-    // 身份绑定/查询: init(14) 是绑定信任根; mfs_srv(11) 只需只读查询;
-    // shell(8) 在 auth 落地前代理登录会话的主体绑定。
-    (CAP_KIND_IDENTITY, Rule::Only(&[8, 11, 14])),
+    // 身份**只读**查询: fat32(6) / mount(9) / mfs(11) 按 msg.from 查主体;
+    // init(14) 也需要读。
+    (CAP_KIND_IDENTITY, Rule::Only(&[6, 9, 11, 14])),
+    // 身份**写**（绑定）: init(14) 是信任根; shell(8) 在 auth 落地前代理
+    // 登录会话的主体绑定。只读服务拿不到这张凭证。
+    (CAP_KIND_IDENTITY_BIND, Rule::Only(&[8, 14])),
 ];
 
 /// 正向要求: 这些域**必须**持有这些能力 (缺了说明授权遗漏或审计读取失灵)。
@@ -131,20 +134,23 @@ const POLICY: [(u64, Rule); 9] = [
 /// 有它"审计通过"才不是空话 —— 若 `SYS_CAP_AUDIT` 读不到任何能力 (门禁拒了 / 编码坏了),
 /// 这些条目会立刻暴露成 `MISSING`。只选**无条件**签发的能力 (不依赖是否探测到某台
 /// PCI 设备), 故任意测试配置下都成立; 设备相关的 MMIO 不能放进这里 (无该网卡时合法缺失)。
-const REQUIRED: [(u64, u64); 13] = [
-    (4, CAP_KIND_IRQ),       // kbd: IRQ1 (无条件)
-    (5, CAP_KIND_IO_PORT),   // block: IDE 端口区间 (无条件)
-    (6, CAP_KIND_SEND_TO),   // fat32_srv → block_srv
-    (7, CAP_KIND_SPAWN),     // app
-    (8, CAP_KIND_SPAWN),     // shell
-    (8, CAP_KIND_IDENTITY),  // shell: 登录会话主体绑定 (auth 落地前的代理)
-    (11, CAP_KIND_IO_PORT),  // mfs_srv: CMOS RTC
-    (11, CAP_KIND_IDENTITY), // mfs_srv: 按 msg.from 查询主体集
-    (14, CAP_KIND_SPAWN),    // init (本域)
-    (14, CAP_KIND_IDENTITY), // init: 主体绑定信任根
-    (15, CAP_KIND_FB),       // gfx_srv: 帧缓冲
-    (21, CAP_KIND_SEND_TO),  // netstack_srv → net_srv
-    (23, CAP_KIND_NET),      // httpd_srv: :80
+const REQUIRED: [(u64, u64); 16] = [
+    (4, CAP_KIND_IRQ),            // kbd: IRQ1 (无条件)
+    (5, CAP_KIND_IO_PORT),        // block: IDE 端口区间 (无条件)
+    (6, CAP_KIND_SEND_TO),        // fat32_srv → block_srv
+    (6, CAP_KIND_IDENTITY),       // fat32_srv: 写权限按主体判定
+    (7, CAP_KIND_SPAWN),          // app
+    (8, CAP_KIND_SPAWN),          // shell
+    (8, CAP_KIND_IDENTITY_BIND),  // shell: 登录会话主体绑定 (auth 落地前的代理)
+    (9, CAP_KIND_IDENTITY),       // mount_srv: 挂载门禁按主体判定
+    (11, CAP_KIND_IO_PORT),       // mfs_srv: CMOS RTC
+    (11, CAP_KIND_IDENTITY),      // mfs_srv: 按 msg.from 查询主体集
+    (14, CAP_KIND_SPAWN),         // init (本域)
+    (14, CAP_KIND_IDENTITY),      // init: 主体查询 (信任根)
+    (14, CAP_KIND_IDENTITY_BIND), // init: 主体绑定信任根
+    (15, CAP_KIND_FB),            // gfx_srv: 帧缓冲
+    (21, CAP_KIND_SEND_TO),       // netstack_srv → net_srv
+    (23, CAP_KIND_NET),           // httpd_srv: :80
 ];
 
 /// 每个被监督域「上一轮已发现它没有存活任务」的标记（两连击去抖，见 [`run`]）。
@@ -416,6 +422,8 @@ fn cap_name(kind: u64) -> &'static str {
         CAP_KIND_FB => "Fb",
         CAP_KIND_IO_PORT => "IoPort",
         CAP_KIND_NET => "Net",
+        CAP_KIND_IDENTITY => "Identity",
+        CAP_KIND_IDENTITY_BIND => "IdentityBind",
         _ => "Unknown",
     }
 }

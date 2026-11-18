@@ -11,12 +11,17 @@
 pub const CLASS_SYSTEM: u64 = 1;
 /// 常驻服务主体（`service:<域号>`）。
 pub const CLASS_SERVICE: u64 = 2;
-/// 登录用户主体（`user:<uid>`）。
+/// 登录用户主体（`user:<account-id>`；序号由 auth 分配，不是 POSIX uid）。
 pub const CLASS_USER: u64 = 3;
-/// 角色主体（`role:<n>`，替代传统 gid）。
+/// 角色主体（`role:<n>`；只是普通主体，不对应传统 gid）。
 pub const CLASS_ROLE: u64 = 4;
 /// 访客主体（匿名会话）。
 pub const CLASS_GUEST: u64 = 5;
+/// 迁移期兼容人格（`compat:<old-uid>`）。
+///
+/// **只由 MFS8 → MFS9 迁移产生**：它是普通主体，迁移后靠显式 grant 获得权利，
+/// 没有 `uid 0` 特例，也没有隐式权威。新卷与新主体不使用这个类别。
+pub const CLASS_COMPAT: u64 = 6;
 
 const CLASS_SHIFT: u32 = 56;
 
@@ -28,22 +33,31 @@ const fn make(class: u64, ordinal: u64) -> u64 {
 pub const SYSTEM_INIT: u64 = make(CLASS_SYSTEM, 1);
 /// 系统主体：包存储（`/system/store`）。
 pub const SYSTEM_STORE: u64 = make(CLASS_SYSTEM, 2);
-/// 系统主体：旧的 root 语义（仅用于 MFS8 迁移，不再有隐式权威）。
-pub const SYSTEM_ROOT: u64 = make(CLASS_SYSTEM, 3);
+/// 系统主体：卷属主（新建/迁移后根目录的 owner）。
+///
+/// 它只是属主主体，权利来自格式化时写入的显式 grant，**不是 root**。
+pub const SYSTEM_VOLUME: u64 = make(CLASS_SYSTEM, 3);
 
 /// 服务主体：按域号派生。服务重启（域号不变）后身份保持不变。
 pub const fn service(domain: u64) -> u64 {
     make(CLASS_SERVICE, domain)
 }
 
-/// 用户主体：按账号 uid 派生；持久账号库建立后由身份服务分配。
-pub const fn user(uid: u64) -> u64 {
-    make(CLASS_USER, uid)
+/// 用户主体：`id` 是 auth 分配的稳定账号序号，**不是 POSIX uid**；0 没有特殊含义。
+pub const fn user(id: u64) -> u64 {
+    make(CLASS_USER, id)
 }
 
-/// 角色主体：替代传统 gid。
+/// 角色主体：只是普通主体，不对应传统 gid。
 pub const fn role(n: u64) -> u64 {
     make(CLASS_ROLE, n)
+}
+
+/// 迁移期兼容人格：把 MFS8 盘上的旧 `uid` 映射成一个普通主体。
+///
+/// 仅用于 `mfs.migrate`；迁移完成后它不是特殊身份，也不会被任何代码路径特判。
+pub const fn compat(old_uid: u64) -> u64 {
+    make(CLASS_COMPAT, old_uid)
 }
 
 /// 公共角色：所有会话都持有（用于 `/tmp`、`/system/store` 等公共路径）。

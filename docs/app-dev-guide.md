@@ -380,10 +380,10 @@ let bytes = unsafe { core::slice::from_raw_parts(page as *const u8, 12) };
 | fat32_srv (6) | FAT32 文件服务，挂载于 `/` | `recv` VFS tag → 解析 FAT32 → 经 block_srv 访问磁盘 |
 | mount_srv (9) | 挂载管理（统一目录树） | `recv` `VFS_LOOKUP_TAG` → 最长前缀匹配 → `reply` `(域<<32)|前缀长度`；`MNTA` 运行时挂载（回复槽位号）/ `MNTD` 卸载 |
 | tmpfs_srv (10) | 内存文件系统，挂载于 `/tmp` | `recv` VFS tag → 平铺节点表 + 字节区读写 |
-| mfs_srv (11) | MorionFS 原创文件系统，挂载于 `/mfs` | `recv` VFS tag → 4 KiB 块 + CRC32 + COW 写时复制 → 经 block_srv 访问 MFS 卷；**目录项存 inode 号**，号到块的映射由 inode 表（索引块 `MFIX` → 表块 `MFIT`）给出，故多个名字可共享同一对象（硬链接）；目录是 ext2 风格**变长目录项**（名字 ≤255 字节、大小写敏感，条目区满后挂 `MFXI` 扩展目录块）；节点带**元数据**（`mode`/`owner`/`nlink`/`mtime`/`ctime`/`atime`，时间取自 CMOS RTC；`mode` 只存储与显示、不强制）；额外支持 `LINK`（硬链接）、`TRNC`（truncate，扩展为稀疏）、`RENM`（rename，可跨目录）、`CHMD`（chmod）；另有快照 tag `MSNP/MSNL/MSNR`、空间回收 `MSGC`（mark & sweep，回收不可达的 COW 旧块）与用量查询 `MSST`（回复 `(总块数 << 32) | 空闲块数`）；**多卷**：内存态只有一份，按请求 tag 的卷编码（fd 类请求由 fd 绑定的卷）**切卷重载**，非主卷挂到 `/usb<卷号>`，空白卷/已有 MFS 卷可用 **`MKFS`**（`vfs::mfs_mkfs(vol)`）显式格式化（会**擦除**该卷；护栏拒绝 FAT/exFAT/ext2 卷） |
-| ext2_srv (12) | ext2 只读兼容，挂载于 `/ext2` | `recv` VFS tag → 只服务 `OPEN/READ/READDIR/STAT/CLOSE`（写类 tag 回 `u64::MAX`）→ 解析超级块 / 块组描述符 / inode 块映射 / 目录项 → 经 block_srv 访问 ext2 卷 |
-| exfat_srv (13) | exFAT（读 + 写），挂载于 `/usb` | `recv` VFS tag → `OPEN/READ/READDIR/STAT/CLOSE` + `CREAT/WRITE/MKDIR/UNLINK/RMDIR/TRUNCATE`（`RENM`/`CHMD`/`LINK` 回 `u64::MAX`）→ 解析引导区 + boot checksum / FAT 链 / entry set（含 set checksum 与 NameHash 生成）/ 分配位图 / upcase 表 → 经 block_srv 访问 exFAT 卷 |
-| shell (8) | 命令行解释器 | `morion::console::readline` 取行 → 命令 `help / echo / uname / version / pwd / ls ([-l]) / cat / run / wget / cd / mkdir / touch / rm / mv / ln / ln -s / chmod / truncate / stat / lstat / readlink / mkfs.mfs / mfs.primary / df / part.create / part.del / part.wipe / part.reload / clear`（含 cwd 相对路径）→ libvfs(先查 mount_srv 路由, 再 `sys_call` 目标服务)；`wget` 走 libnetv 的 TCP 客户端到客户机内建 HTTP 服务 |
+| mfs_srv (11) | MorionFS 原创文件系统，挂载于 `/mfs` | `recv` VFS tag → 4 KiB 块 + CRC32 + COW 写时复制 → 经 block_srv 访问 MFS 卷；**目录项存 inode 号**，号到块的映射由 inode 表（索引块 `MFIX` → 表块 `MFIT`）给出，故多个名字可共享同一对象（硬链接）；目录是 ext2 风格**变长目录项**（名字 ≤255 字节、大小写敏感，条目区满后挂 `MFXI` 扩展目录块）；节点带**元数据**（属主权利位 / `owner_principal` / `nlink` / `mtime` / `ctime` / `atime`，时间取自 CMOS RTC）；访问判定是 **Principal + Grant**：属主快路径 + 卷级 GRANT_TABLE，逐级 `TRAVERSE`；显式授权用 `GRNT`/`RVKE`/`GRTS`（`vfs::grant/revoke/grants`），没有 `CHMD`；额外支持 `LINK`（硬链接）、`TRNC`（truncate，扩展为稀疏）、`RENM`（rename，可跨目录）；另有快照 tag `MSNP/MSNL/MSNR`、空间回收 `MSGC`（mark & sweep，回收不可达的 COW 旧块）与用量查询 `MSST`（回复 `(总块数 << 32) | 空闲块数`）；**多卷**：内存态只有一份，按请求 tag 的卷编码（fd 类请求由 fd 绑定的卷）**切卷重载**，非主卷挂到 `/usb<卷号>`，空白卷/已有 MFS 卷可用 **`MKFS`**（`vfs::mfs_mkfs(vol)`）显式格式化（会**擦除**该卷；护栏拒绝 FAT/exFAT/ext2 卷） |
+| ext2_srv (12) | ext2 兼容（读 + 有限写），挂载于 `/ext2` | `recv` VFS tag → `OPEN/READ/READDIR/STAT/CLOSE` + `CREAT/WRITE/UNLINK`（其余写类 tag 回 `u64::MAX`）→ 解析超级块 / 块组描述符 / inode 块映射 / 目录项 → 经 block_srv 访问 ext2 卷 |
+| exfat_srv (13) | exFAT（读 + 写），挂载于 `/usb` | `recv` VFS tag → `OPEN/READ/READDIR/STAT/CLOSE` + `CREAT/WRITE/MKDIR/UNLINK/RMDIR/TRUNCATE`（`RENM`/`LINK` 回 `u64::MAX`）→ 解析引导区 + boot checksum / FAT 链 / entry set（含 set checksum 与 NameHash 生成）/ 分配位图 / upcase 表 → 经 block_srv 访问 exFAT 卷 |
+| shell (8) | 命令行解释器 | `morion::console::readline` 取行 → 命令 `help / echo / uname / version / pwd / ls ([-l]) / cat / run / wget / cd / mkdir / touch / rm / mv / ln / ln -s / grant / revoke / grants / whoami / id / truncate / stat / lstat / readlink / mkfs.mfs / mfs.primary / df / part.create / part.del / part.wipe / part.reload / clear`（含 cwd 相对路径）→ libvfs(先查 mount_srv 路由, 再 `sys_call` 目标服务)；`wget` 走 libnetv 的 TCP 客户端到客户机内建 HTTP 服务 |
 | init (14) | 服务监督者 | 每 40 ms 用 `sys_domain_alive` 巡检长期驻留的服务域；发现无存活任务即**原地重启**（优先 `SYS_SPAWN_ELF_MODULE` 引导模块内存镜像，失败回退 `SYS_SPAWN_ELF_AT` 盘上镜像），**域号不变** |
 | gfx_srv (15) | 图形服务（屏幕归用户态） | `sys_fb_info`/`sys_fb_map`/`sys_fb_takeover` 接管帧缓冲；`GFX_TAG` 请求（`FILL/RECT/BLIT/TEXT/CLEAR/MOVE/QUERY`）→ 逐笔绘制并回读校验；客户端经共享表面（`SYS_SHARE_PAGE`）传像素与文本 |
 | net_srv (16) | virtio-net 用户态驱动 | `DeviceGrant::load()` 取授权 + `sys_device_config_read` 自解析能力链表 → virtio-modern 传输层与 RX/TX 队列；MSI-X 中断化（`sys_irq_poll` / `sys_irq_wait`） |
@@ -411,13 +411,13 @@ let bytes = unsafe { core::slice::from_raw_parts(page as *const u8, 12) };
 > （`long_len == 0` 表示只有短名）——显示时优先用长名（shell 的非 ASCII 字节折成 `?`，
 > 因为内核字体只有 ASCII）。MFS 名字最长 255 字节，但端到端受单条 IPC 路径（95 字节）限制。
 >
-> 元数据字段只有 MFS 会填真值；其它文件服务填默认值（权限按目录/文件给 0755/0644、
-> 属主 0、链接数 1、时间 0 = 未知）。`vfs::stat(path)` 回传完整 `Stat`（含三个时间戳）。
+> 元数据字段只有 MFS 会填真值；其它文件服务填默认值（默认权利、属主 0、链接数 1、
+> 时间 0 = 未知）。`vfs::stat(path)` 回传完整 `Stat`（`owner` / `rights` + 三个时间戳）。
 >
 > 两个请求把**路径放在调用方共享页**里而不是 payload（payload 只有 95 字节，装不下
 > "路径 + 结果页地址"，且结果页地址必须由客户端指定）：
 > `vfs::rename(src, dst)` / `vfs::rename_into(src, dst, buf)`（页内 `src\0dst`）、
-> `vfs::stat_into(path, buf)` / `vfs::chmod_into(path, mode, buf)`。用 `RESULT_BUF` 的
+> `vfs::stat_into(path, buf)` / `vfs::grant_into(path, principal, rights, buf)`。用 `RESULT_BUF` 的
 > 客户端（app）直接调不带 `_into` 的版本。
 >
 > 注意 `rename` 的两个路径必须路由到**同一个文件服务**（跨挂载点的搬迁不支持），
@@ -427,8 +427,8 @@ let bytes = unsafe { core::slice::from_raw_parts(page as *const u8, 12) };
 
 | 服务 | 职责 | 状态 |
 | --- | --- | --- |
-| ext2/ext4 服务（读写） | 兼容既有 Linux 分区并支持写入 | 只读已完成（`ext2_srv` 域 12）；写支持规划中，见 roadmap-fs.md |
-| exFAT 服务（读写） | 兼容 U 盘 / SD 卡（>32 GiB 主流格式）并支持写入 | ✅ 已完成（`exfat_srv` 域 13，挂载 `/usb`；读 + 写，`rename`/`chmod`/`link` 除外），见 roadmap-fs.md 阶段 D |
+| ext2/ext4 服务（读写） | 兼容既有 Linux 分区并支持写入 | `ext2_srv`（域 12）读 + 有限写（`CREAT/WRITE/UNLINK`）已完成；ext4 规划中，见 roadmap-fs.md |
+| exFAT 服务（读写） | 兼容 U 盘 / SD 卡（>32 GiB 主流格式）并支持写入 | ✅ 已完成（`exfat_srv` 域 13，挂载 `/usb`；读 + 写，`rename`/`link` 除外），见 roadmap-fs.md 阶段 D |
 | GUI 服务 | 图形界面 | 远期 |
 
 ### 输出约定（避免打断 shell 提示符）

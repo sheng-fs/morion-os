@@ -1,4 +1,5 @@
 use crate::common::*;
+use morion::identity;
 use morion::syscall::*;
 use morion::vfs;
 
@@ -1417,13 +1418,22 @@ const MAX_FD: usize = 16;
 /// `mfs_last_errno`, 不会与"成功"混淆)。
 const FAT_EACCES: u64 = 2;
 
-/// 调用者是否 root (uid 0)。
+/// 调用者是否允许写 FAT32。
 ///
 /// FAT32 没有属主 / 权限位模型, 无法做 per-file 判定; 最小可行策略是**写类操作只允许
-/// root**、读类放行。身份按 `msg.from` 经 `SYS_CRED` 查询 (域号由内核填写, 不可伪造)。
-/// 查询失败按"非 root"处理 (fail closed), 绝不静默放行写。
-fn fat_caller_is_root(domain: u64) -> bool {
-    matches!(sys_cred_of(domain), Some((0, _)))
+/// 已绑定且非访客的主体**、读类放行。身份按 `msg.from` 经 `SYS_PRINCIPAL_OF` 查询
+/// (域号由内核填写, 不可伪造)。未绑定 / 查询失败只对**引导期静态域**回退放行；
+/// 运行期新建域 (>= 28) 一律拒绝写。
+fn fat_caller_can_write(domain: u64) -> bool {
+    if let Some(set) = sys_principal_of(domain) {
+        if set.iter().any(|&p| p != 0) {
+            return set
+                .iter()
+                .any(|&p| p != 0 && (p >> 56) != identity::CLASS_GUEST);
+        }
+    }
+    // 全 0 / 查询失败 = 引导早期 (init 尚未绑定): 只放行静态引导域。
+    domain < 28
 }
 
 #[derive(Clone, Copy)]
@@ -1813,7 +1823,8 @@ pub fn run() {
         block_wb_flush();
 
         let tag = vfs::tag_body(msg.tag);
-        // FAT32 无属主模型: 写类操作 (创建/写/删/改名/建目录/截断) 只允许 uid 0;
+        // FAT32 无属主模型: 写类操作 (创建/写/删/改名/建目录/截断) 只允许
+        // 已绑定且非 guest 的主体;
         // 读类 (open/read/readdir/stat) 放行。跨域调用同样按 `msg.from` 的当前身份判定,
         // 因此 shell 里 `su` 降权后立刻失去写权限。失败回明确 EACCES, 不静默降级。
         if matches!(
@@ -1825,7 +1836,7 @@ pub fn run() {
                 | vfs::VFS_RMDIR_TAG
                 | vfs::VFS_RENAME_TAG
                 | vfs::VFS_TRUNCATE_TAG
-        ) && !fat_caller_is_root(msg.from)
+        ) && !fat_caller_can_write(msg.from)
         {
             sys_reply(vfs::err_reply(FAT_EACCES));
             continue;

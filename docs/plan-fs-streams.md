@@ -3,6 +3,10 @@
 > 环境准备、回归门禁与并行协作约定见 [dev-workflow.md](dev-workflow.md)。
 > 本文是**规划与验收口径**（入库）；每条流的字段都以「可被另一个会话照着做完」为准。
 > 行号基于 2026-10-02 的工作区状态，**会随改动漂移**，只作锚点用。
+>
+> ⚠️ **历史文档**：文中的 `MFS8`、`uid/gid`、`chmod/chown` 是当时的规划背景；
+> 当前实现已是 **MFS9 / Principal + Grant**（见 [design-identity.md](design-identity.md)），
+> `ext2_srv` 也已支持 `CREAT/WRITE/UNLINK`。不要按本文的旧格式描述实现。
 
 ---
 
@@ -10,7 +14,7 @@
 
 路线图 [roadmap-fs.md](roadmap-fs.md) 里 M1–M8、S2 补齐、S3a/S3b、S6 **全部已完成 ✅**：
 
-- 五个文件服务：`fat32_srv`(rw) / `exfat_srv`(rw) / `ext2_srv`(**只读**) / `tmpfs_srv` / `mfs_srv`（自研 MorionFS，MFS8）。
+- 五个文件服务：`fat32_srv`(rw) / `exfat_srv`(rw) / `ext2_srv`(读 + 有限写) / `tmpfs_srv` / `mfs_srv`（自研 MorionFS，**当前 MFS9**）。
 - MFS 能力面：读写、COW、空闲位图外置（上限 ≈127.25 GiB）、三级间接（单文件 >4 GiB）、目录溢出块 + 长名（≤255 B）、时间戳/权限/owner、`rename`/`truncate`、硬链接、软链接、快照（环 8）+ 回滚 + GC、`mkfs.mfs`/`mfs.primary`/`mfs.snap…` shell 命令。
 - 多卷：MBR/GPT 分区解析 + 卷表 + 额外卷自动挂 `/usb<卷号>`；`part.*` 建/删/清分区表。
 - 真盘：2026-10-02 用 238.5G thinkplus 跑通「擦除重建 → mkfs → 写文件 → 重启读回」，宿主侧解出 MFS8 超级块、卷容量被 clamp 到 130304 MiB(127.25 GiB)。

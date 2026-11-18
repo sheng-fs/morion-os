@@ -51,8 +51,10 @@ shell: type 'help' for commands
 | `mv` | `mv <src> <dst>` | 重命名 / 移动（同一次请求内跨目录；**不支持跨文件系统**） |
 | `ln` | `ln <file> <new-name>` | 给已有文件再加一个名字（**硬链接**；同文件系统、仅限文件） |
 | `ln -s` | `ln -s <target> <link-name>` | 建**软链接**（M5c；仅 MFS；目标原样存，可悬空） |
-| `chmod` | `chmod <octal-mode> <path>` | 设置权限位（仅 MFS；04b 起**参与访问判定**，仅属主或 uid 0 可改） |
-| `chown` | `chown <uid>:<gid> <path>` | 改属主 / 属组（仅 MFS；只有 uid 0 能成功） |
+| `grant` | `grant <path> <principal> <rights>` | 给主体授予权利（仅 MFS；需要节点 `ADMIN`）。`rights` 可写 `r/w/c/d/x/a/i` 或全名 |
+| `revoke` | `revoke <path> <principal>` | 撤销主体在节点上的授权（仅 MFS；需要节点 `ADMIN`） |
+| `grants` | `grants <path>` | 列出节点的授权条目（主体 + 权利） |
+| `whoami` / `id` | `whoami` \| `id` | 打印当前主体集合（主主体 + 角色），不再打印 uid/gid |
 | `truncate` | `truncate <file> <size>` | 把文件截断/扩展到 `<size>` 字节（扩展为稀疏） |
 | `stat` | `stat <path>` | 打印权限 / 属主 / 链接数 / 大小 / 时间（**跟随**软链接） |
 | `lstat` | `lstat <path>` | 同 `stat`，但作用于**链接自身**（不跟随；悬空链接也能看） |
@@ -104,10 +106,12 @@ commands:
   mv <src> <dst> rename / move (same filesystem)
   ln <src> <dst> hard link an existing file (same filesystem)
   ln -s <target> <name>  symbolic link (target kept verbatim; MFS only)
-  chmod <mode> <path>  set permission bits (octal; enforced since 04b)
-  chown <uid>:<gid> <path>  change owner/group (MFS; uid 0 only)
+  grant <path> <principal> <rights>  grant rights to a principal (MFS)
+  revoke <path> <principal>  revoke a principal's grant (MFS)
+  grants <path>  list grants on a node
+  whoami / id    print the current principal set
   truncate <file> <size>  resize a file (sparse on grow)
-  stat <path>    show metadata (mode / owner / links / times)
+  stat <path>    show metadata (owner principal / rights / links / times)
   lstat <path>   like stat but on the link itself (no follow)
   readlink <link>  print a symbolic link's target (no follow)
   mkfs.mfs <vol> [--force]  create a MorionFS filesystem on a volume (ERASES it)
@@ -141,10 +145,10 @@ commands:
 ### `ls [-l] [path]`
 
 - 短格式每条目一行：目录 `[DIR]  NAME`，文件 `[FILE] NAME  size=<字节>`。
-- `-l` 长格式：`<类型+权限> owner=<域id> uid=<uid> gid=<gid> links=<n> size=<宽度8>  <YYYY-MM-DD HH:MM>  NAME`。
-  权限串形如 `-rw-r--r--`（目录首位为 `d`）；元数据由文件服务的 `readdir` 一并回传，
-  故 `-l` **不产生额外 IPC**。非 MFS 的服务只填默认值（权限按目录/文件给 0755/0644、
-  `owner/uid/gid` 0、链接数 1、时间 `(unknown)`）。
+- `-l` 长格式：`<类型+属主权利> <owner-principal> links=<n> size=<宽度8>  <YYYY-MM-DD HH:MM>  NAME`。
+  权限串由**属主权利位**渲染（如 `rwx---a`）；`owner` 是主体名（`user:1000` / `service:11` /
+  `guest`），不再是域 id + uid/gid。元数据由文件服务的 `readdir` 一并回传，故 `-l`
+  **不产生额外 IPC**；非 MFS 服务只填默认权利、owner 0、链接数 1、时间 `(unknown)`。
 - 名字优先用**长名**（VFAT LFN / ext2 名字 / MFS 名字），没有则回退 8.3 短名。
 - 错误：
   - `ls: path too long` — 拼出的绝对路径超过内部缓冲
@@ -344,24 +348,38 @@ lspci: 9 device(s)
 - 成功打印 `ln -s: <link-name> -> <target>`；用法错误：`ln: usage: ln -s <target> <link-name>`。
 - 失败：`ln -s: failed (name exists, target empty/too long, or no MFS): <link-name>`。
 
-### `chmod <octal-mode> <path>`
+### `grant <path> <principal> <rights>`
 
-- `<octal-mode>` 是八进制权限（如 `644`、`755`、`1777`，低 12 位有效）。
-- 成功打印 `chmod: mode=<十进制> <path>`；非法的 mode：`chmod: bad mode: <mode>`。
-- 失败：`chmod: failed: <path>`。
-- **04b 起权限位参与访问判定**：仅**节点属主**或 `uid 0` 可改（否则服务回 `EPERM`）。
-  shell 身份受引导期静态表影响 —— 引导期服务域（含 shell 自己）= `uid 0`，故这里的
-  `chmod` 实际总是被放行；低权身份（运行期新建域 = `uid 1000`）才会被拒。
-- 非 MFS 的服务不支持，会返回失败。
+- 给主体授予权利（仅 MFS）。`<principal>` 接受 `guest`、`user:<id>`、`role:<n>`、
+  `service:<domain>`、`system:<n>`；`<rights>` 是逗号分隔的
+  `traverse,t,read,r,write,w,create,c,delete,d,exec,x,admin,a,inherit,i`。
+- 需要调用者在该节点上有 `ADMIN`；非属主且无 `ADMIN` 会被服务拒绝（`EPERM`）。
+- 成功打印 `grant: <principal> += <rights> <path>`；失败打印服务返回的原始码。
 
-### `chown <uid>:<gid> <path>`
+### `revoke <path> <principal>`
 
-- 改文件 / 目录 / 软链接的**属主 uid** 与**属组 gid**（仅 MFS）。
-- 成功打印 `chown: <path> -> <uid>:<gid>`；非法参数：`chown: bad uid` / `chown: bad gid`。
-- 失败：`chown: failed (uid 0 required): <path>` —— 04b 最小实现里**只有 `uid 0`** 能改
-  （演进项：属主可把自己文件的 gid 改到所属组）。
-- 用途：老 MFS8 盘的 `uid/gid` 为 0（旧文件全归 root），把目录/文件 `chown` 给低权用户即可
-  让运行期程序读写；`mkfs.mfs` 是另一条处置路径（重建文件系统）。
+- 撤销主体在该节点上的授权（含 `ADMIN`）。同样需要节点 `ADMIN`。
+- 成功打印 `revoke: <principal> <path>`；条目不存在返回 `ENOENT`。
+
+### `grants <path>`
+
+- 列出节点上的授权条目：主体 + 权利位。需要 `READ + ADMIN`。
+- 输出一行一个 `principal rights`；没有条目时只打印表头。
+
+### `whoami` / `id`
+
+- 打印当前会话的主体集合：主主体 + 角色（如 `user:1000`、`role:all`）。
+- 不再打印 uid/gid；`id` 是 `whoami` 的别名。
+
+### 账户与登录
+
+- 账户库在 tmpfs 的 `/etc`：`/etc/passwd` 为 `name:principal:home`（主体是 16 位
+  十六进制），`/etc/shadow` 为 `name:salt:hash`。没有 uid/gid 字段。
+- 首次启动生成 `admin`（`user:1`，口令 `admin`）与 `user`（`user:1000`，口令
+  `user`）；登录后请用 `passwd` 改掉。
+- `su [user]` 一律要求目标账户口令，**没有 uid 0 / root 免密例外**；默认目标是
+  `admin`。
+- `/etc/shadow` 只允许 `system`（启动会话）或 `admin` 会话读取。
 
 ### `truncate <file> <size>`
 
@@ -375,11 +393,11 @@ lspci: 9 device(s)
 
 ### `stat <path>`
 
-- 打印 `File / Type / Mode / Owner / Uid / Gid / Links / Size / Modify / Change` 各行；
-  `Owner` 是创建者**域号**（诊断用），`Uid`/`Gid` 是访问判定用的属主身份（04b）。
+- 打印 `File / Type / Mode / Owner / Rights / Links / Size / Modify / Change` 各行；
+  `Owner` 是属主**主体**（如 `user:1000`、`service:11`），`Rights` 是属主权利位。
 - 时间格式 `YYYY-MM-DD HH:MM`（UTC，来自 CMOS RTC）；未知时间打印 `(unknown)`。
 - 失败：`stat: cannot stat <path>`。
-- 非 MFS 的服务返回默认值（权限 0755/0644、属主/uid/gid 0、链接数 1、时间未知）。
+- 非 MFS 的服务返回默认值（默认权利、owner 0、链接数 1、时间未知）。
 - **跟随软链接**：`stat link` 打印的是目标文件的信息。
 
 ### `lstat <path>`

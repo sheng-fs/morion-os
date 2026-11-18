@@ -50,15 +50,14 @@ const ENV_EMPTY: EnvVar = EnvVar {
 // 账户数据库与会话 (login / passwd / su / logout)
 // ---------------------------------------------------------------------------
 //
-// 账户文件存放在 MorionFS 的根目录, 由 shell 在启动时**额外**把 MFS 根挂到 `/etc`
-// (MFS 本身仍挂在 `/mfs`), 于是对用户可见的路径就是 `/etc/passwd` 与 `/etc/shadow`:
+// 账户文件存放在 **tmpfs**（会话期有效）; shell 启动时把 tmpfs 挂到 `/etc`,
+// 对用户可见的路径就是 `/etc/passwd` 与 `/etc/shadow`:
 //
-//   /etc/passwd   name:uid:gid:home        (每行一个账户)
+//   /etc/passwd   name:principal:home      (每行一个账户；principal 为 16 位十六进制)
 //   /etc/shadow   name:salt:hash           (salt / hash 为 16 位十六进制)
 //
-// 权限: `passwd` 0644 (所有用户可读, 登录需要), `shadow` 0600 且属主 0:0 —— 只有
-// uid 0 能读。文件服务按**真实内核身份**判定 (见 mfs_srv 的 `mfs_check_access`),
-// 所以 uid 1000 的进程读 `/etc/shadow` 会拿到 `EACCES`。
+// 身份是 **Principal**（高 8 位类别 + 低 56 位序号），不是 uid/gid。账户库只把
+// 用户名映射到主体；`0` 没有特殊含义，也没有隐式 root。
 //
 // 哈希: 加盐 FNV-1a 64 + 64 轮混合。**非密码学强度, 仅占位** —— 没有随机源、没有
 // 内存硬化、也没有抗 GPU 的设计; 真做认证应换成 Argon2/scrypt 一类的 KDF。
@@ -75,7 +74,7 @@ const ACCT_HOME_MAX: usize = 96;
 const PASSWD_FILE_MAX: usize = 512;
 /// `/etc/shadow` 读取上限。
 const SHADOW_FILE_MAX: usize = 1024;
-/// 会话栈深度 (root → user → root 再加一层余量)。
+/// 会话栈深度 (system → admin/user 再加一层余量)。
 const SESSION_MAX: usize = 4;
 /// 口令 / 用户名的单次输入上限。
 const SECRET_MAX: usize = 64;
@@ -87,8 +86,8 @@ const AUTH_TRIES: u32 = 3;
 struct Acct {
     name_len: u8,
     name: [u8; ACCT_NAME_MAX],
-    uid: u16,
-    gid: u16,
+    /// 账户对应的主体（auth 分配；不是 uid）。
+    principal: u64,
     home_len: u8,
     home: [u8; ACCT_HOME_MAX],
 }
@@ -96,11 +95,13 @@ struct Acct {
 const ACCT_EMPTY: Acct = Acct {
     name_len: 0,
     name: [0; ACCT_NAME_MAX],
-    uid: 0,
-    gid: 0,
+    principal: 0,
     home_len: 0,
     home: [0; ACCT_HOME_MAX],
 };
+
+/// 默认管理账户的主体（`user:1`；只是普通主体，权威来自显式 grant）。
+const ADMIN_PRINCIPAL: u64 = identity::user(1);
 
 impl Acct {
     fn name(&self) -> &str {
@@ -114,8 +115,8 @@ impl Acct {
 /// 一个登录会话: 身份 + 家目录 + 当时的 cwd (logout 时原样恢复)。
 #[derive(Clone, Copy)]
 struct Session {
-    uid: u16,
-    gid: u16,
+    /// 会话主主体。
+    principal: u64,
     name_len: u8,
     name: [u8; ACCT_NAME_MAX],
     home_len: u8,
@@ -125,8 +126,7 @@ struct Session {
 }
 
 const SESSION_EMPTY: Session = Session {
-    uid: 0,
-    gid: 0,
+    principal: 0,
     name_len: 0,
     name: [0; ACCT_NAME_MAX],
     home_len: 0,
@@ -150,8 +150,7 @@ impl Session {
 /// 由账户记录生成会话 (cwd 暂置 `/`, 由 `apply_session` 切家目录后再同步)。
 fn session_of(a: &Acct) -> Session {
     let mut s = SESSION_EMPTY;
-    s.uid = a.uid;
-    s.gid = a.gid;
+    s.principal = a.principal;
     s.name_len = a.name_len;
     s.name = a.name;
     s.home_len = a.home_len;
@@ -477,7 +476,7 @@ pub fn run() {
         }
     }
 
-    // 初始工作目录为根, 初始身份由内核给出 (引导期服务域 = root)。
+    // 初始工作目录为根；初始会话是命名系统主体 `system:init`（见下方绑定）。
     let mut st = ShellState {
         cwd: [0; CWD_MAX],
         cwd_len: 1,
@@ -489,29 +488,24 @@ pub fn run() {
     st.cwd[0] = b'/';
     st.env_set("PATH", "/");
 
-    // 账户数据库: 挂到 `/etc` 并首次生成默认 root / user。
+    // 账户数据库: 挂到 `/etc` 并首次生成默认 admin / user。
     // 挂载点 `/etc` 由镜像构建时预创建（见 Makefile 的 ESP 目录），运行期不再 mkdir：
     // 真机启动早期文件服务可能正忙，逐目录探测会把 shell 卡在 SYS_CALL 上。
     shell_setup_accounts(true);
 
-    let start = acct_find_uid(0).unwrap_or_else(|| {
-        let mut a = ACCT_EMPTY;
-        a.uid = 0;
-        a.gid = 0;
-        let n = b"root";
-        a.name[..n.len()].copy_from_slice(n);
-        a.name_len = n.len() as u8;
-        let h = b"/home/root";
-        a.home[..h.len()].copy_from_slice(h);
-        a.home_len = h.len() as u8;
-        a
-    });
-    st.session = session_of(&start);
+    // 启动会话是**命名系统主体** `system:init`（安装/维护模式），不是 uid 0。
+    // 它的权威来自 `init` 的显式绑定与 `role:all` 的 grant；登录后由 `login` 重绑。
+    st.session = SESSION_EMPTY;
+    st.session.principal = identity::SYSTEM_INIT;
+    let n = b"system";
+    st.session.name[..n.len()].copy_from_slice(n);
+    st.session.name_len = n.len() as u8;
+    let h = b"/";
+    st.session.home[..h.len()].copy_from_slice(h);
+    st.session.home_len = h.len() as u8;
     st.session.cwd[0] = b'/';
     st.session.cwd_len = 1;
-    // 启动会话是 root (安装/维护模式): 把本域主体同步成 root, 否则 MFS 会按 init
-    // 绑定的 user:1000 判定, 与 shell 自己显示的会话不符。
-    let _ = bind_session_identity(start.uid, start.gid);
+    let _ = bind_session_identity(identity::SYSTEM_INIT);
     st.sync_session_env();
 
     // G4: **输入完全在用户态** —— 内核只把按键字节搬进队列, 行编辑/回显由
@@ -580,8 +574,8 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             println("  version        print version and build");
             println("  pwd            print working directory");
             println("  whoami         print the current user name");
-            println("  id             print uid / gid of this process");
-            println("  su [user|uid]  switch identity (target password; root may skip with an empty one)");
+            println("  id             print the current principal and roles");
+            println("  su [user]      switch identity (always requires the target password)");
             println("  login [user]   log in as a user (asks for that user's password)");
             println("  passwd [user]  change a password (own password needs the old one)");
             println("  logout         return to the previous session (alias: exit)");
@@ -1342,13 +1336,12 @@ fn shell_version() {
 // ---------------------------------------------------------------------------
 //
 // 设计说明 (重要):
-//   * 文件服务按**真实内核身份**判定权限; 内核的 `SYS_CRED` 只允许**降权**
-//     (uid 0 → 其它), 不允许在同一域内把身份再提回 0。
-//   * 因此 shell 作为**会话管理器**保持引导期身份 (uid 0): 登录/切换只改变 shell
-//     记录的会话身份与 USER/HOME/cwd。否则 root → user 之后 `logout` 永远回不到
-//     root (内核会拒绝), `passwd` 也无法再写 0600 的 /etc/shadow。
-//   * 账户文件的 0600 权限仍由 MFS 对**其它域**强制执行 (uid 1000 的应用读
-//     /etc/shadow 会得到 EACCES); shell 侧再按会话身份拦一次 (见 `cat` 的守卫)。
+//   * 文件服务按 **Principal + Grant** 判定权限；内核不保存 uid/gid，也没有隐式
+//     root。每次登录/切换只是把本域主体集重绑成目标账户的主体。
+//   * shell 在 `auth` 落地前持有 `IdentityBind`，因此可以重绑自己；会话栈让
+//     `logout` 恢复到上一个主体。
+//   * `/etc` 挂在 tmpfs 上没有 MFS 授权表可用，`/etc/shadow` 的读取由 shell
+//     按会话主体再拦一次（system / admin 会话，见 `cat` 的守卫）。
 //
 // 口令哈希: 加盐 FNV-1a 64 位 + 64 轮混合 —— **非密码学强度, 仅占位**。
 
@@ -1397,10 +1390,10 @@ fn fs_write_file(path: &str, data: &[u8]) -> bool {
     if fd == u64::MAX {
         return false;
     }
-    if vfs::truncate(fd, 0) == u64::MAX {
-        vfs::close(fd);
-        return false;
-    }
+    // tmpfs 不实现 `TRUNCATE`；账户文件要么是新建（本来就是 0 字节），要么是
+    // 定长重写（shadow 的 salt/hash 都是 16 位十六进制），故截断失败可以忽略。
+    // 之前把失败当硬错误，导致 `/etc/passwd` 永远建不出来。
+    let _ = vfs::truncate(fd, 0);
     let mut off = 0usize;
     while off < data.len() {
         let n = (data.len() - off).min(4096);
@@ -1443,11 +1436,6 @@ fn trim_ascii(mut b: &[u8]) -> &[u8] {
         }
     }
     b
-}
-
-/// 解析十进制 u16 (字节切片)。
-fn parse_u16_bytes(b: &[u8]) -> Option<u16> {
-    parse_u16_dec(core::str::from_utf8(b).ok()?)
 }
 
 /// 解析 16 进制 u64 (最多 16 位)。
@@ -1503,8 +1491,8 @@ fn acct_load(out: &mut [Acct]) -> usize {
         if line.is_empty() || line[0] == b'#' {
             continue;
         }
-        // name:uid:gid:home
-        let mut fields: [&[u8]; 4] = [b"", b"", b"", b""];
+        // name:principal(hex):home
+        let mut fields: [&[u8]; 3] = [b"", b"", b""];
         let mut fi = 0usize;
         for f in line.split(|&b| b == b':') {
             if fi < fields.len() {
@@ -1512,22 +1500,17 @@ fn acct_load(out: &mut [Acct]) -> usize {
                 fi += 1;
             }
         }
-        if fi < 4 || fields[0].is_empty() {
+        if fi < 3 || fields[0].is_empty() {
             continue;
         }
-        let uid = match parse_u16_bytes(fields[1]) {
-            Some(v) => v,
-            None => continue,
-        };
-        let gid = match parse_u16_bytes(fields[2]) {
+        let principal = match parse_hex64(fields[1]) {
             Some(v) => v,
             None => continue,
         };
         let mut a = ACCT_EMPTY;
         a.name_len = copy_name(&mut a.name, fields[0]);
-        a.uid = uid;
-        a.gid = gid;
-        a.home_len = copy_name(&mut a.home, fields[3]);
+        a.principal = principal;
+        a.home_len = copy_name(&mut a.home, fields[2]);
         out[count] = a;
         count += 1;
     }
@@ -1548,71 +1531,9 @@ fn acct_find(name: &str) -> Option<Acct> {
     None
 }
 
-/// 按 uid 查账户。
-fn acct_find_uid(uid: u16) -> Option<Acct> {
-    let mut list = [ACCT_EMPTY; ACCT_MAX];
-    let n = acct_load(&mut list);
-    let mut i = 0usize;
-    while i < n {
-        if list[i].uid == uid {
-            return Some(list[i]);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// 把 `uid` 的十进制写法写进 `out`, 返回长度。
-fn uid_decimal(uid: u16, out: &mut [u8]) -> usize {
-    let mut tmp = [0u8; 5];
-    let mut n = 0;
-    let mut v = uid;
-    loop {
-        tmp[n] = b'0' + (v % 10) as u8;
-        n += 1;
-        v /= 10;
-        if v == 0 || n == tmp.len() {
-            break;
-        }
-    }
-    let m = n.min(out.len());
-    for i in 0..m {
-        out[i] = tmp[n - 1 - i];
-    }
-    m
-}
-
-/// 解析 `su` / `login` 的目标: 先查账户表, 再按十进制 uid 查; `allow_unknown_uid`
-/// (仅无 `/etc/shadow` 的兼容模式) 允许切到账户表里没有的 uid。
-fn acct_resolve(spec: &str, allow_unknown_uid: bool) -> Option<Acct> {
-    if let Some(a) = acct_find(spec) {
-        return Some(a);
-    }
-    let uid = parse_u16_dec(spec)?;
-    if let Some(a) = acct_find_uid(uid) {
-        return Some(a);
-    }
-    if !allow_unknown_uid {
-        return None;
-    }
-    let mut a = ACCT_EMPTY;
-    a.uid = uid;
-    a.gid = if uid == 0 { 0 } else { uid };
-    let mut tmp = [0u8; 8];
-    let n = uid_decimal(uid, &mut tmp);
-    let mut name = [0u8; ACCT_NAME_MAX];
-    let mut hn = 0usize;
-    // 名字仍按 uid 数字, 家目录 /home/<uid>。
-    name[..n].copy_from_slice(&tmp[..n]);
-    let prefix = b"/home/";
-    a.home[..prefix.len()].copy_from_slice(prefix);
-    hn += prefix.len();
-    a.home[hn..hn + n].copy_from_slice(&tmp[..n]);
-    hn += n;
-    a.name_len = n as u8;
-    a.name = name;
-    a.home_len = hn as u8;
-    Some(a)
+/// 解析 `su` / `login` 的目标：只接受账户名（不再有“未知 uid”兼容路径）。
+fn acct_resolve(spec: &str) -> Option<Acct> {
+    acct_find(spec)
 }
 
 /// 加盐 FNV-1a 64 位混合 (**非密码学强度, 仅占位**)。
@@ -1641,14 +1562,14 @@ fn kdf(password: &[u8], salt: u64) -> u64 {
 }
 
 /// 生成盐。没有随机源, 只用计数器 + 用户名混合 —— **明确不是密码学随机**。
-fn new_salt(name: &str, uid: u16) -> u64 {
+fn new_salt(name: &str, principal: u64) -> u64 {
     static mut SEQ: u64 = 0;
     let seq = unsafe {
         SEQ = SEQ.wrapping_add(1);
         SEQ
     };
     let mut h = fnv1a(0x243F_6A88_85A3_08D3, name.as_bytes());
-    h = fnv1a(h, &uid.to_le_bytes());
+    h = fnv1a(h, &principal.to_le_bytes());
     h = fnv1a(h, &seq.to_le_bytes());
     let mut x = h ^ 0x9E37_79B9_7F4A_7C15;
     x ^= x >> 30;
@@ -1754,7 +1675,7 @@ fn shadow_update(name: &str, salt: u64, hash: u64) -> bool {
     fs_write_file(ACCT_SHADOW, &out[..o])
 }
 
-/// 启动时准备账户数据库: 把 tmpfs 挂到 `/etc`, 首次使用时生成 root / user。
+/// 启动时准备账户数据库: 把 tmpfs 挂到 `/etc`, 首次使用时生成 admin / user。
 ///
 /// 账户只在本会话有效（没有可用的持久卷时，这是唯一不会阻塞启动的选择）。
 fn shell_setup_accounts(announce: bool) -> bool {
@@ -1774,7 +1695,9 @@ fn shell_setup_accounts(announce: bool) -> bool {
         println("login: account db in RAM (session-only) - run 'passwd' to change");
     }
     if !fs_exists(ACCT_PASSWD) {
-        let def = b"root:0:0:/home/root\nuser:1000:1000:/home/user\n";
+        // name:principal(16 位十六进制):home —— 主体而不是 uid/gid。
+        // admin = user:1（默认管理账户）、user = user:1000。
+        let def = b"admin:0300000000000001:/home/admin\nuser:03000000000003E8:/home/user\n";
         if !fs_write_file(ACCT_PASSWD, def) {
             if announce {
                 println("login: cannot create /etc/passwd");
@@ -1783,12 +1706,15 @@ fn shell_setup_accounts(announce: bool) -> bool {
         }
     }
     if !fs_exists(ACCT_SHADOW) {
-        // 默认口令 root/root、user/user —— 仅占位, 登录后请用 `passwd` 改掉。
+        // 默认口令 admin/admin、user/user —— 仅占位, 登录后请用 `passwd` 改掉。
         let mut buf = [0u8; SHADOW_FILE_MAX];
         let mut o = 0usize;
-        let defaults: [(&str, &[u8], u16); 2] = [("root", b"root", 0), ("user", b"user", 1000)];
-        for (name, pw, uid) in defaults {
-            let salt = new_salt(name, uid);
+        let defaults: [(&str, &[u8], u64); 2] = [
+            ("admin", b"admin", ADMIN_PRINCIPAL),
+            ("user", b"user", identity::user(1000)),
+        ];
+        for (name, pw, principal) in defaults {
+            let salt = new_salt(name, principal);
             let k = push_shadow_line(&mut buf[o..], name, salt, kdf(pw, salt));
             o += k;
         }
@@ -1799,14 +1725,14 @@ fn shell_setup_accounts(announce: bool) -> bool {
             return false;
         }
         if announce {
-            println("login: created default accounts root (uid 0) and user (uid 1000)");
+            println("login: created default accounts admin (user:1) and user (user:1000)");
         }
     }
     // 账户库在 tmpfs 上 (无持久卷): 没有 MFS 授权表可用, 访问控制由 shell 的会话
-    // 检查承担 (`cat /etc/shadow` 只允许 root 会话)。
+    // 检查承担 (`cat /etc/shadow` 只允许 system / admin 会话)。
     // 家目录约定 `/home/<user>`: 不存在就建一个, 让登录后真的能切过去。
     ensure_home_dir("/home");
-    ensure_home_dir("/home/root");
+    ensure_home_dir("/home/admin");
     ensure_home_dir("/home/user");
     if announce {
         println("login: account database ready (/etc/passwd, /etc/shadow; shadow 0600)");
@@ -1867,17 +1793,12 @@ fn snapshot_session(st: &ShellState) -> Session {
     s
 }
 
-/// 把本域的主体集绑定为 `user:<uid>` + 公共角色 + `role:<gid>`。
+/// 把本域的主体集绑定为 `principal` + 公共角色。
 ///
-/// 门禁是 `Capability::Identity`; 当前 shell 兼作登录代理, 只有它能在会话切换时改
-/// 自己的主体集。认证服务 (`auth`) 落地后这一步会移到那边。
-fn bind_session_identity(uid: u16, gid: u16) -> bool {
-    let set = [
-        identity::user(uid as u64),
-        identity::ROLE_ALL,
-        identity::role(gid as u64),
-        0,
-    ];
+/// 门禁是 `Capability::IdentityBind`; 当前 shell 兼作登录代理，只有它能在会话切换时
+/// 改自己的主体集。认证服务 (`auth`) 落地后这一步会移到那边。
+fn bind_session_identity(principal: u64) -> bool {
+    let set = [principal, identity::ROLE_ALL, 0, 0];
     sys_principal_bind(syscall::domain_id(), &set) == 1
 }
 
@@ -1994,7 +1915,7 @@ fn shell_login(st: &mut ShellState, arg: &str) {
         flush();
         let n = read_secret(&mut pw);
         if verify_password(acct.name(), &pw[..n]) {
-            if !bind_session_identity(acct.uid, acct.gid) {
+            if !bind_session_identity(acct.principal) {
                 println("login: principal bind failed");
                 return;
             }
@@ -2009,7 +1930,7 @@ fn shell_login(st: &mut ShellState, arg: &str) {
     println("login: 3 failed attempts, staying in the current session");
 }
 
-/// `passwd [user]` — 改口令。改自己的要先验旧口令; 改别人只有 root 可以。
+/// `passwd [user]` — 改口令。改自己的要先验旧口令; 改别人只有 system/admin 会话可以。
 fn shell_passwd(st: &mut ShellState, arg: &str) {
     if !accounts_ready() {
         println("passwd: account database unavailable (no /etc/shadow)");
@@ -2028,8 +1949,11 @@ fn shell_passwd(st: &mut ShellState, arg: &str) {
         }
     };
     let is_self = acct.name() == own_s;
-    if !is_self && st.session.uid != 0 {
-        println("passwd: permission denied (only root may change another user's password)");
+    if !is_self
+        && st.session.principal != identity::SYSTEM_INIT
+        && st.session.principal != ADMIN_PRINCIPAL
+    {
+        println("passwd: permission denied (only system/admin may change another user's password)");
         return;
     }
     let mut pw = [0u8; SECRET_MAX];
@@ -2068,7 +1992,7 @@ fn shell_passwd(st: &mut ShellState, arg: &str) {
         println("passwd: passwords do not match");
         return;
     }
-    let salt = new_salt(acct.name(), acct.uid);
+    let salt = new_salt(acct.name(), acct.principal);
     if shadow_update(acct.name(), salt, kdf(&pw1[..n1], salt)) {
         print("passwd: password updated for ");
         println(acct.name());
@@ -2077,14 +2001,17 @@ fn shell_passwd(st: &mut ShellState, arg: &str) {
     }
 }
 
-/// `su [user|uid]` — 切换会话身份。
+/// `su [user]` — 切换会话身份。
 ///
-/// * 有账户数据库: 非 root 切换必须输入**目标用户的口令** (3 次); root 可以空口令跳过。
-/// * 没有 `/etc/shadow` (兼容旧行为): 只有 root 可以切换, 由内核真实降权。
+/// 一律要求**目标账户的口令**（3 次）；没有“root 可跳过”的特例，也没有未知 uid
+/// 兼容路径。切换成功后把本域主体集换成目标账户的主体（内核门禁 `IdentityBind`）。
 fn shell_su(st: &mut ShellState, arg: &str) {
-    let has_db = accounts_ready();
-    let spec = if arg.is_empty() { "root" } else { arg };
-    let acct = match acct_resolve(spec, !has_db) {
+    if !accounts_ready() {
+        println("su: account database unavailable (no /etc/shadow)");
+        return;
+    }
+    let spec = if arg.is_empty() { "admin" } else { arg };
+    let acct = match acct_resolve(spec) {
         Some(a) => a,
         None => {
             print("su: unknown user: ");
@@ -2092,60 +2019,32 @@ fn shell_su(st: &mut ShellState, arg: &str) {
             return;
         }
     };
-    if acct.uid == st.session.uid && acct.gid == st.session.gid {
+    if acct.principal == st.session.principal {
         print("su: already ");
         println(acct.name());
         return;
     }
     let mut pw = [0u8; SECRET_MAX];
-    if has_db {
-        let mut ok = false;
-        if st.session.uid == 0 {
-            // root 可以直接切换; 也接受输入目标口令 (空行 = 跳过)。
-            print("Password for ");
-            print(acct.name());
-            print(" (empty = skip): ");
-            flush();
-            let n = read_secret(&mut pw);
-            ok = n == 0 || verify_password(acct.name(), &pw[..n]);
-            if !ok {
-                println("su: incorrect password");
+    let mut tries = 0u32;
+    while tries < AUTH_TRIES {
+        print("Password: ");
+        flush();
+        let n = read_secret(&mut pw);
+        if verify_password(acct.name(), &pw[..n]) {
+            if !bind_session_identity(acct.principal) {
+                println("su: principal bind failed (kernel rejected the change)");
                 return;
             }
-        } else {
-            let mut tries = 0u32;
-            while tries < AUTH_TRIES {
-                print("Password: ");
-                flush();
-                let n = read_secret(&mut pw);
-                if verify_password(acct.name(), &pw[..n]) {
-                    ok = true;
-                    break;
-                }
-                println("su: incorrect password");
-                tries += 1;
-            }
-            if !ok {
-                print("su: 3 failed attempts, staying as ");
-                println(st.session.name());
-                return;
-            }
-        }
-    } else {
-        // 兼容: 没有账户数据库时, 只有 root 可以 su (真实降权)。
-        if st.session.uid != 0 {
-            println("su: permission denied: only uid 0 may switch users (no password mechanism)");
+            apply_session(st, &acct, true);
+            print("su: now ");
+            println(acct.name());
             return;
         }
+        println("su: incorrect password");
+        tries += 1;
     }
-    // 认证通过后把本域的主体集换成目标身份 (内核门禁: `Capability::Identity`)。
-    if !bind_session_identity(acct.uid, acct.gid) {
-        println("su: principal bind failed (kernel rejected the change)");
-        return;
-    }
-    apply_session(st, &acct, true);
-    print("su: now ");
-    println(acct.name());
+    print("su: 3 failed attempts, staying as ");
+    println(st.session.name());
 }
 
 /// `logout` / `exit` — 回到上一个会话 (栈空时给出提示)。
@@ -2155,13 +2054,11 @@ fn shell_logout(st: &mut ShellState) {
         return;
     }
     let prev = st.stack[st.depth - 1];
-    if !fs_exists(ACCT_SHADOW) {
-        // 兼容旧语义: 恢复需要内核允许 (非 root 的提权会被拒绝)。
-        if !bind_session_identity(prev.uid, prev.gid) {
-            print("logout: cannot restore previous identity (principal bind denied); staying as ");
-            println(st.session.name());
-            return;
-        }
+    // 恢复上一个会话的主体；内核门禁仍是 `IdentityBind`（shell 过渡持有）。
+    if !bind_session_identity(prev.principal) {
+        print("logout: cannot restore previous identity (principal bind denied); staying as ");
+        println(st.session.name());
+        return;
     }
     st.depth -= 1;
     st.session = prev;
@@ -2182,18 +2079,16 @@ fn shell_logout(st: &mut ShellState) {
 fn shell_whoami(st: &ShellState) {
     print(st.session.name());
     print("  ");
-    print_principal(identity::user(st.session.uid as u64));
+    print_principal(st.session.principal);
     println("");
 }
 
 /// `id` — 打印当前**会话**的主体与角色。
 fn shell_id(st: &ShellState) {
     print("principal=");
-    print_principal(identity::user(st.session.uid as u64));
+    print_principal(st.session.principal);
     print(" roles=");
     print_principal(identity::ROLE_ALL);
-    print(",");
-    print_principal(identity::role(st.session.gid as u64));
     print(" (");
     print(st.session.name());
     print(")");
@@ -2549,10 +2444,15 @@ fn print_principal(p: u64) {
     let class = p >> 56;
     let n = p & ((1 << 56) - 1);
     match class {
-        identity::CLASS_SYSTEM => {
-            print("system:");
-            print_u64(n);
-        }
+        identity::CLASS_SYSTEM => match n {
+            1 => print("system:init"),
+            2 => print("system:store"),
+            3 => print("system:volume"),
+            _ => {
+                print("system:");
+                print_u64(n);
+            }
+        },
         identity::CLASS_SERVICE => {
             print("service:");
             print_u64(n);
@@ -2566,6 +2466,10 @@ fn print_principal(p: u64) {
             print_u64(n);
         }
         identity::CLASS_GUEST => print("guest"),
+        identity::CLASS_COMPAT => {
+            print("compat:");
+            print_u64(n);
+        }
         _ => print_u64(p),
     }
 }
@@ -3386,10 +3290,13 @@ fn shell_cat(st: &ShellState, arg: &str) {
             return;
         }
     };
-    // `/etc/shadow` 只有 uid 0 可读: MFS 的 0600 拦得住其它域, 但 shell 自己以 uid 0
-    // 运行 (会话管理器), 故这里再按**会话身份**拦一次。
-    if path == ACCT_SHADOW && st.session.uid != 0 {
-        println("cat: /etc/shadow: permission denied (only uid 0 may read it)");
+    // `/etc/shadow` 只有 system / admin 会话可读。账户库在 tmpfs 上没有 MFS 授权表
+    // 可依，故由 shell 按**会话主体**再拦一次；不是 uid 0 特例。
+    if path == ACCT_SHADOW
+        && st.session.principal != identity::SYSTEM_INIT
+        && st.session.principal != ADMIN_PRINCIPAL
+    {
+        println("cat: /etc/shadow: permission denied (system/admin session required)");
         return;
     }
     let fd = vfs::open(path);

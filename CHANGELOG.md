@@ -40,13 +40,29 @@
 - **app 自测启动竞态**：先等 `init` 完成主体绑定再跑权限/卷级用例，避免以 guest 身份
   误判文件系统故障。
 
+### 清理（身份残渣与文档一致性）
+
+- 删除内核 `Cred` 表、`SYS_CRED` 处理臂和用户态包装；内核不再保存 uid/gid。
+- `Identity` 拆成只读 `Identity`（`SYS_PRINCIPAL_OF`）与写 `IdentityBind`
+  （`SYS_PRINCIPAL_BIND`）；`mfs_srv` / `mount_srv` / `fat32_srv` 只持只读能力。
+- `mount_srv` / `fat32_srv` 的写与挂载门禁由 `uid 0` 改为「已绑定且非 guest」主体判定。
+- shell 账户库改为 `name:principal:home`，删除 uid/gid 字段、`uid 0` 免密/特权路径
+  与未知 uid 兼容；启动会话是命名主体 `system:init`，默认账户为 `admin` / `user`。
+- `SYSTEM_ROOT` → `SYSTEM_VOLUME`；MFS8 迁移映射 `uid N` → `compat:N`，无 `uid 0` 特例。
+- 修复账户库创建：`fs_write_file` 不再把 tmpfs 不支持的 `TRUNCATE` 当硬错误，
+  `/etc/passwd` / `/etc/shadow` 现在能在启动时生成；`su user` / `logout` 已实测通过。
+- 引导早期主体回退：`mount_srv` / `fat32_srv` 在全 0 主体集时只放行静态引导域，
+  避免 shell 在 `init` 绑定前挂 `/etc` 被误拒。
+- 文档现状同步：shell-reference、app-dev-guide、commands、architecture、README、
+  roadmap 的历史标注；design-permissions / plan-fs-streams 明确标记为历史。
+
 ### 验证
 
-- `make fmt` / `make clippy` 全绿；内核单测 72 passed。
+- `make fmt` / `make clippy` 全绿；内核单测 69 passed（删除 3 个 uid/gid 用例）。
 - QEMU 全量回归 `REGRESS_EXIT=0`：FS-13 改为 grant/revoke + GC 持久性；
   FS-34..37 改为 principal 语义（无 grant → `EPERM`、授权可读、非属主授权/撤销 → `EPERM`、
   `ENOENT` 可区分）；SEC-1..10 先测出 `1110011011`（SEC-4/5/8 被突破），加固后
-  `1111111111`；`cap-audit: domains=28 violations=0`。
+  `1111111111`；`cap-audit: domains=28 caps=127 violations=0`。
 - **提示**：`make iso` 不构建 `hello.mex`，跑回归前需 `make hello`。
 
 ## [Unreleased] — 2026-11-15

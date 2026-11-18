@@ -192,5 +192,5 @@ OUT_DIR=build/nogui bash scripts/fs-regress.sh /tmp/nogui.log
 | `scripts/fs-regress.sh` | **门禁第 ④ 条**：全量 QEMU 回归 + 判据汇总（含 `AHCI1 … sector0=test`）。每轮重置 `spare/pt/vblk/ahci`，并就地往 `nvme.img` 补 `hello.mex` 与服务镜像 |
 | `scripts/probe-shell.sh` | 注入探针：起机 + 经 QEMU monitor 敲 shell 命令，~1 分钟出结果（4 个开关见 §3） |
 | `scripts/fsck-leak.sh` | `mfs.fsck --repair` 的泄漏回收用例（宿主改镜像 + 三轮启动，~17 分钟；判定只看 `mfs.fsck:` 三行） |
-| `scripts/usb-rw.sh` | 真机 U 盘端到端读写（`part.wipe` → `mkfs.mfs` → 写文件 → 只读重启读回 + 宿主解 MFS8 超级块） |
+| `scripts/usb-rw.sh` | 真机 U 盘端到端读写（`part.wipe` → `mkfs.mfs` → 写文件 → 只读重启读回 + 宿主解 MFS9 超级块） |
 | `scripts/ra-check.sh` | rust-analyzer 的项目级检查入口（配合仓库根 `rust-analyzer.toml`，消 no_std crate 的 `#[panic_handler]` 假红） |

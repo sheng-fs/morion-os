@@ -117,10 +117,10 @@ pub const SYS_LOG_READ: u64 = 59;
 pub const SYS_LOG_OLDEST: u64 = 65;
 /// 控制台行编辑开关: `a1 != 0` 开始, `0` 结束。编辑期间别的域的输出会被内核暂存。
 pub const SYS_CONSOLE_LINE_EDIT: u64 = 66;
-/// 进程身份 (多用户最小闭环): `(操作, 参数1, 参数2)`。
+/// **已退役**的 04b 临时 uid/gid 接口（号段保留，不分配）。
 ///
-/// `0` = 查自己 → 打包的 `(uid << 32) | gid`; `1` = 设置自己 (`uid`, `gid`, 返回 1/0,
-/// 只允许降权); `2` = 只读查询指定域 (`参数1` = 域号, 域不存在返回 `u64::MAX`)。
+/// 身份已改由 [`SYS_PRINCIPAL_INFO`]/[`SYS_PRINCIPAL_BIND`]/[`SYS_PRINCIPAL_OF`]
+/// 承担；用户态不再有 uid/gid 接口。
 pub const SYS_CRED: u64 = 67;
 /// 性能飞地运行期**设备窗口映射**（§6.2 最小切片）:
 /// `(设备选择, 期望 IOVA, 窗口字节数)` → 实际 IOVA / `u64::MAX - n`（错误码）。
@@ -386,31 +386,6 @@ pub fn sys_uname(buf: &mut [u8], which: u64) -> u64 {
     unsafe { syscall(SYS_UNAME, buf.as_ptr() as u64, buf.len() as u64, which) }
 }
 
-/// 取本进程的 `(uid, gid)` (内核按域记录); 失败返回 `None`。
-pub fn sys_cred_get() -> Option<(u16, u16)> {
-    unpack_cred(unsafe { syscall(SYS_CRED, 0, 0, 0) })
-}
-
-/// 设置本进程的 `(uid, gid)`: 只有 `uid 0` 能换成别的身份 (即**只允许降权**),
-/// 非 root 只能传入自身当前值。成功返回 `true`。
-pub fn sys_cred_set(uid: u16, gid: u16) -> bool {
-    unsafe { syscall(SYS_CRED, 1, uid as u64, gid as u64) == 1 }
-}
-
-/// 只读查询**指定域**的 `(uid, gid)` —— 文件服务据此按 IPC 的 `msg.from` 判定
-/// 发起者身份 (域号由内核在 IPC 层填写, 不可伪造)。域不存在返回 `None`。
-pub fn sys_cred_of(domain: u64) -> Option<(u16, u16)> {
-    unpack_cred(unsafe { syscall(SYS_CRED, 2, domain, 0) })
-}
-
-/// 解包 `(uid << 32) | gid`; `u64::MAX` 是失败值。
-fn unpack_cred(v: u64) -> Option<(u16, u16)> {
-    if v == u64::MAX {
-        return None;
-    }
-    Some((((v >> 32) & 0xFFFF) as u16, (v & 0xFFFF) as u16))
-}
-
 /// 加载可执行文件 (ELF64 `ET_EXEC`) 并启动, 返回**新域 id** (失败 `u64::MAX`)。
 ///
 /// `image` 是完整的 ELF 镜像字节 (须在本域已映射的内存里)。内核会全量校验再映射;
@@ -625,8 +600,10 @@ pub const CAP_KIND_FB: u64 = 5;
 pub const CAP_KIND_IO_PORT: u64 = 6;
 /// `Net` (N6): `arg = (port_lo << 16) | port_hi`（闭区间）。
 pub const CAP_KIND_NET: u64 = 7;
-/// `Identity`: 绑定/查询域主体集，无参数（只授予 `init` / 身份服务）。
+/// `Identity`: **只读**查询域主体集，无参数（文件/挂载服务使用）。
 pub const CAP_KIND_IDENTITY: u64 = 8;
+/// `IdentityBind`: 绑定域主体集，无参数（只授予 `init` / 身份服务；`shell` 过渡持有）。
+pub const CAP_KIND_IDENTITY_BIND: u64 = 9;
 
 /// 「能力随 IPC 传递」: 把自己**持有**的能力委派给目标域 `to`, 成功返回 1。
 ///

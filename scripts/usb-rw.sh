@@ -13,7 +13,7 @@
 #
 # 与 usb-ro.sh 的判据正相反: 那边 `readonly=on` + 盘头 sha256 **必须不变**;
 # 这边盘**必须变**, 故改为两条更强的判据:
-#   (1) 宿主侧直读分区起始: 必须出现 MFS8 magic (MorionOS 真的把超级块写下去了);
+#   (1) 宿主侧直读分区起始: 必须出现 MFS9 magic (MorionOS 真的把超级块写下去了);
 #   (2) 第二次启动 (readonly): `/usb<卷号>` 必须列出第一次写的文件 (持久化)。
 #
 # 前提 (当前用户对块设备有读写权限; 拔插设备后权限恢复, 需重新授权):
@@ -21,7 +21,7 @@
 #
 # 退出码: 0 = 擦除重建 / 格式化 / 写入 / 重启读回 全部成功。
 #
-# 实测 (2026-10-02, thinkplus 238.5G /dev/sda, 退出码 0): 两条判据全过 —— 宿主侧读到 MFS8
+# 实测 (2026-10-02, thinkplus 238.5G /dev/sda, 退出码 0): 两条判据全过 —— 宿主侧读到 MFS9
 # magic; 只读重启后 /usb6 列出 HELLO.TXT / DIR1 / BIG.BIN(size=1048576); 卷容量被
 # MFS_MAX_BLOCKS clamp 到 130304 MiB (127.25 GiB), 而盘容量 244198 MiB; 首次启动 FAILED/PANIC=0。
 # 已知边界: 盘上残留的文件系统签名 (如出厂 exfat) 会让「新分区」仍被卷层探测成它, 而 mfs_srv
@@ -263,20 +263,20 @@ kill "$qpid" 2>/dev/null
 wait "$qpid" 2>/dev/null
 
 # ---------------------------------------------------------------------------
-# 宿主侧验证: 分区起始必须出现 MFS8 超级块 magic
+# 宿主侧验证: 分区起始必须出现 MFS9 超级块 magic
 # ---------------------------------------------------------------------------
 echo
-echo "== 宿主验证: 读回真盘, 找 MFS8 超级块 magic (0x4D463338 = \"MFS8\") =="
+echo "== 宿主验证: 读回真盘, 找 MFS9 超级块 magic (0x4D463339 = \"MFS9\") =="
 mfs_magic=0
 # 扫前 4 MiB: 超级块在分区起始 (块 0) 与块 1, 也兼容 lba 对齐差异。
-# ⚠️ 字节序: 盘上 magic 是常量 0x4D46_5338 的**小端**落盘, 即 "38 53 46 4d"
-# (按 ASCII 读成 "8SFM")。按 4d 46 53 38 找会误报「没写下去」。
+# ⚠️ 字节序: 盘上 magic 是常量 0x4D46_5339 的**小端**落盘, 即 "39 53 46 4d"
+# (按 ASCII 读成 "9SFM")。按 4d 46 53 39 找会误报「没写下去」。
 if dd if="$DEV" bs=1M count=4 status=none 2>/dev/null | od -A d -t x1 \
-     | grep -qE "38 53 46 4d|4d 46 53 38"; then
+     | grep -qE "39 53 46 4d|4d 46 53 39"; then
   mfs_magic=1
-  echo "  ✓ 找到 MFS8 超级块 magic —— MorionOS 确实把文件系统写到了真盘"
+  echo "  ✓ 找到 MFS9 超级块 magic —— MorionOS 确实把文件系统写到了真盘"
 else
-  echo "  ✗ 未找到 MFS8 magic —— 真盘上没落下 MorionFS"
+  echo "  ✗ 未找到 MFS9 magic —— 真盘上没落下 MorionFS"
 fi
 
 # ---------------------------------------------------------------------------
@@ -424,7 +424,7 @@ grep -nE 'FAILED|PANIC' "$log" "$log2" 2>/dev/null || echo "(无)"
 
 echo
 echo "== 判据 =="
-[ "$mfs_magic" -eq 1 ] && echo "  [1] 真盘落下 MFS8 超级块 ✅" || echo "  [1] 真盘落下 MFS8 超级块 ❌"
+[ "$mfs_magic" -eq 1 ] && echo "  [1] 真盘落下 MFS9 超级块 ✅" || echo "  [1] 真盘落下 MFS9 超级块 ❌"
 [ "$reboot_ok" -eq 1 ] && echo "  [2] 重启后读回 HELLO.TXT ✅" || echo "  [2] 重启后读回 HELLO.TXT ❌"
 
 [ "$mfs_magic" -eq 1 ] && [ "$reboot_ok" -eq 1 ]

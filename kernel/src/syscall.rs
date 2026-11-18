@@ -8,10 +8,7 @@
 //! 系统调用 ABI (与 System V 对齐):
 //!   - 编号在 `rax`, 参数在 `rdi, rsi, rdx`, 返回值在 `rax`。
 
-use alloc::vec::Vec;
 use core::arch::global_asm;
-
-use spin::Mutex;
 
 use x86_64::instructions::port::Port;
 use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
@@ -191,14 +188,10 @@ pub const SYS_LOG_OLDEST: u64 = 65;
 /// 真机 SAFE 变体下屏幕就是内核终端, shell 回显与各驱动的异步日志共用同一个「当前行」；
 /// 不做隔离的话驱动日志会把用户半打完的命令冲掉。见 [`crate::video::set_line_edit`]。
 pub const SYS_CONSOLE_LINE_EDIT: u64 = 66;
-/// 进程身份 (多用户最小闭环): `rdi = 操作, rsi = 参数, rdx = 参数`。
+/// **已退役**的 04b 临时 uid/gid 接口（号段保留，不分配）。
 ///
-/// 操作: `0` = 查自己 → 打包的 `(uid << 32) | gid`；`1` = 设置自己 (`rsi = uid`,
-/// `rdx = gid`, 返回 1/0)；`2` = 查**指定域** (`rsi = 域号`, 只读, 域不存在返回
-/// `u64::MAX`) —— 文件服务据此按 IPC 的 `msg.from` 判定发起者身份。
-///
-/// 提权门禁在 [`handle_cred`]: 只有 `uid 0` 能换成别的身份, 非 root 只能做"设为自身
-/// 当前值"的空操作。身份按域保存, 域槽位复用后回落到默认值 (见 [`cred_of`])。
+/// 身份已改由 `SYS_PRINCIPAL_INFO/BIND/OF(70–72)` 承担；内核不再保存 uid/gid，
+/// 也没有任何处理臂 —— 调用它只会落到未知 syscall 的失败路径。
 pub const SYS_CRED: u64 = 67;
 /// 性能飞地运行期**设备窗口映射**（§6.2 最小切片）: `rdi = 设备选择`（`u64::MAX` = 本域设备，
 /// 或 `bus<<16 | dev<<8 | func`）、`rsi = 期望 IOVA`（页对齐、非用户地址；**`0` = 由内核
@@ -579,115 +572,6 @@ fn restart_in_place(target: u64, image: &[u8]) -> u64 {
         target
     } else {
         u64::MAX
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 进程身份 (多用户最小闭环)
-// ---------------------------------------------------------------------------
-
-/// 一个域的进程身份 (`uid`/`gid` 与 MFS 落盘字段同宽, `u16`)。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Cred {
-    uid: u16,
-    gid: u16,
-}
-
-const CRED_ROOT: Cred = Cred { uid: 0, gid: 0 };
-const CRED_USER: Cred = Cred {
-    uid: 1000,
-    gid: 1000,
-};
-
-/// 一条登记过的身份: 连同登记时的页表根一起记, 域槽位被复用 (新域 = 新页表) 后
-/// 旧身份自动作废, 不会让新域"继承"上一个域的身份。
-#[derive(Clone, Copy)]
-struct CredEntry {
-    pml4: u64,
-    cred: Cred,
-}
-
-/// 按域 id 索引的身份表 (`None` = 未显式设置, 取默认身份)。
-static CREDS: Mutex<Vec<Option<CredEntry>>> = Mutex::new(Vec::new());
-
-/// 域的**默认**身份: 引导期服务域 = `0:0`, 运行期新建域 = `1000:1000`。
-///
-/// 与 `mfs_srv` 早期按域号现算的静态映射一致, 故升级后既有服务的行为不变;
-/// 差别只在 `SYS_CRED` 设置之后 —— 那时以本表为准。
-fn cred_default(domain: u64) -> Cred {
-    if domain < crate::domain::BOOT_DOMAINS {
-        CRED_ROOT
-    } else {
-        CRED_USER
-    }
-}
-
-/// 该域当前身份; 未登记 / 域已销毁重建时返回默认身份。
-fn cred_of(domain: u64) -> Cred {
-    if !crate::domain::is_alive(domain) {
-        return cred_default(domain);
-    }
-    let pml4 = crate::domain::pml4_of(domain);
-    match CREDS.lock().get(domain as usize).and_then(|e| *e) {
-        Some(e) if e.pml4 == pml4 => e.cred,
-        _ => cred_default(domain),
-    }
-}
-
-/// 身份变更门禁: 只有 `uid 0` 可以换成别的身份 (或保持 root); 非 root 只能把
-/// 身份"设置为自身当前值" (空操作) —— 即**只允许降权, 不允许提权**。
-fn cred_change_allowed(cur: Cred, uid: u16, gid: u16) -> bool {
-    if cur.uid == CRED_ROOT.uid {
-        true
-    } else {
-        cur.uid == uid && cur.gid == gid
-    }
-}
-
-/// 记录域的身份 (门禁不通过返回 false, 域不存在也返回 false)。
-fn cred_set(domain: u64, uid: u16, gid: u16) -> bool {
-    if !crate::domain::is_alive(domain) {
-        return false;
-    }
-    if !cred_change_allowed(cred_of(domain), uid, gid) {
-        return false;
-    }
-    let entry = CredEntry {
-        pml4: crate::domain::pml4_of(domain),
-        cred: Cred { uid, gid },
-    };
-    let mut table = CREDS.lock();
-    let idx = domain as usize;
-    if table.len() <= idx {
-        table.resize(idx + 1, None);
-    }
-    table[idx] = Some(entry);
-    true
-}
-
-/// `(uid, gid)` → 打包值 (`uid` 高 32 位, `gid` 低 32 位)。
-fn pack_cred(c: Cred) -> u64 {
-    ((c.uid as u64) << 32) | c.gid as u64
-}
-
-/// `SYS_CRED` 的处理入口: `0` 查自己 / `1` 设置自己 / `2` 查指定域。
-fn handle_cred(domain: u64, op: u64, a1: u64, a2: u64) -> u64 {
-    match op {
-        0 => pack_cred(cred_of(domain)),
-        1 => {
-            if a1 > u16::MAX as u64 || a2 > u16::MAX as u64 {
-                return 0;
-            }
-            cred_set(domain, a1 as u16, a2 as u16) as u64
-        }
-        2 => {
-            // 只读查询: 文件服务按 IPC 的 `msg.from` 判身份, 域不存在时明确失败。
-            if !crate::domain::is_alive(a1) {
-                return u64::MAX;
-            }
-            pack_cred(cred_of(a1))
-        }
-        _ => u64::MAX,
     }
 }
 
@@ -1316,7 +1200,9 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         }
         SYS_PRINCIPAL_BIND => {
             let me = crate::scheduler::current_domain();
-            if !crate::cap::has(me, crate::cap::Capability::Identity) {
+            // 写与读分离：只有 `IdentityBind` 能改主体集；只读的 `Identity`
+            // （mfs_srv / mount_srv / fat32_srv）拿不到绑定权。
+            if !crate::cap::has(me, crate::cap::Capability::IdentityBind) {
                 return 0;
             }
             if !user_buf_ok(a2, 32) {
@@ -1423,8 +1309,6 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             crate::video::set_line_edit(a1);
             0
         }
-        // 进程身份 (多用户最小闭环): 查 / 设置本域 uid:gid, 或只读查询别的域。
-        SYS_CRED => handle_cred(crate::scheduler::current_domain(), a1, a2, a3),
         SYS_PCI_INFO => {
             // a2 = 用户缓冲 (3 个 u64): pci::syscall_info 只做范围校验, 这里补逐页
             // 映射确认, 避免向未映射地址回写导致内核缺页停机。
@@ -1508,32 +1392,6 @@ mod tests {
         assert!(!user_range_ok(u64::MAX - 4, 16));
         // 恰好到上界仍是合法的（end-1 在用户空间内）。
         assert!(user_range_ok(USER_SPACE_END - 16, 16));
-    }
-
-    /// 默认身份: 引导期服务域 = `0:0`, 运行期新建域 = `1000:1000`。
-    #[test]
-    fn cred_default_follows_boot_domain() {
-        assert_eq!(cred_default(0), CRED_ROOT);
-        assert_eq!(cred_default(crate::domain::BOOT_DOMAINS - 1), CRED_ROOT);
-        assert_eq!(cred_default(crate::domain::BOOT_DOMAINS), CRED_USER);
-    }
-
-    /// 身份变更门禁: root 可降权 (或空操作), 非 root 只能空操作, 绝不允许提权。
-    #[test]
-    fn cred_change_only_allows_drop_from_root() {
-        assert!(cred_change_allowed(CRED_ROOT, 1000, 1000));
-        assert!(cred_change_allowed(CRED_ROOT, 0, 0));
-        assert!(cred_change_allowed(CRED_USER, 1000, 1000));
-        assert!(!cred_change_allowed(CRED_USER, 0, 0));
-        assert!(!cred_change_allowed(CRED_USER, 1001, 1001));
-        assert!(!cred_change_allowed(Cred { uid: 500, gid: 500 }, 0, 0));
-    }
-
-    /// 打包布局: uid 在高 32 位、gid 在低 32 位 (用户态按同布局解)。
-    #[test]
-    fn cred_pack_layout() {
-        assert_eq!(pack_cred(CRED_ROOT), 0);
-        assert_eq!(pack_cred(CRED_USER), (1000u64 << 32) | 1000);
     }
 
     /// 重复映射必须是**错误码**, 而不是把内核打崩。
