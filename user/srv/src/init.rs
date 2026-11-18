@@ -39,6 +39,7 @@
 //! `SYS_SHARE_PAGE`)，且 `ipc::call` 在目标域无存活任务时**失败返回**而非永久挂起 ——
 //! 三者缺一，重启后的屏幕要么涂花、要么陷入崩溃循环、要么把客户端卡死。
 
+use libdevmodel::{Class, DriverManifest, ManifestAdmission, DRIVER_ABI_VERSION};
 use morion::exec;
 use morion::identity;
 use morion::syscall::*;
@@ -69,6 +70,30 @@ const SUPERVISED: [(u64, &str); 17] = [
 
 /// 巡检周期 (ms)。
 const POLL_MS: u64 = 40;
+
+/// init 监督的**驱动域**的 manifest 表（ABI 准入门禁）。
+///
+/// 这不是动态设备发现：manifest 是**静态声明**，只回答「这个驱动域与宿主 ABI 是否
+/// 兼容」。启动镜像由内核加载，init 拦不住首次加载；但 init 是唯一持有
+/// `Capability::Spawn` 的重启者，故在**每次重启前**以及启动后先做一遍准入核对，
+/// ABI 不匹配就拒绝重启（并打印 `init: driver <id> abi mismatch`）。
+///
+/// 只登记 [`SUPERVISED`] 里实际存在的驱动域；block(5) / ahci(18) / xhci(19) /
+/// r8169(26) / hda(27) 不在监督表里，故这里不写（写了也永远不会被调用）。
+const DRIVER_MANIFESTS: [(u64, DriverManifest); 6] = [
+    (4, DriverManifest::new("kbd", Class::Input, 20, 0, 0)),
+    (16, DriverManifest::new("net_srv", Class::Net, 10, 0, 0)),
+    (22, DriverManifest::new("e1000e_srv", Class::Net, 10, 0, 0)),
+    (24, DriverManifest::new("e1000_srv", Class::Net, 10, 0, 0)),
+    (25, DriverManifest::new("wifi_srv", Class::Wlan, 10, 0, 0)),
+    (
+        28,
+        DriverManifest::new("devmgr_srv", Class::Platform, 10, 0, 0),
+    ),
+];
+
+/// 每个 manifest 是否已打印过「准入成功」—— 保证每域只一行，重启时不刷屏。
+static mut MANIFEST_OK: [bool; DRIVER_MANIFESTS.len()] = [false; DRIVER_MANIFESTS.len()];
 
 /// 盘上服务目录 (FAT32 根卷)。
 const SERVICE_DIR: &str = "/system/services/";
@@ -211,6 +236,57 @@ fn bind_principals() {
     println("init: principals bound (system:init + service:<domain>, app/shell=user:1000)");
 }
 
+/// 查 `domain` 的驱动 manifest；不在表里返回 `None`（非驱动域不受 ABI 门禁约束）。
+fn manifest_for(domain: u64) -> Option<DriverManifest> {
+    let mut i = 0usize;
+    while i < DRIVER_MANIFESTS.len() {
+        if DRIVER_MANIFESTS[i].0 == domain {
+            return Some(DRIVER_MANIFESTS[i].1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 驱动域启动/重启前的 ABI 门禁：`Accepted` 才放行。
+///
+/// 准入成功每域只打印一行（`init: driver manifest <id> abi=<n> ok`）；不匹配打印
+/// `init: driver <id> abi mismatch` 并拒绝启动/重启。表外域直接放行。
+fn manifest_gate(domain: u64) -> bool {
+    let Some(manifest) = manifest_for(domain) else {
+        return true;
+    };
+    match manifest.admit(DRIVER_ABI_VERSION) {
+        ManifestAdmission::Accepted => {
+            // 找到该域在表里的槽位，用一次性标记避免重启路径刷屏。
+            let mut i = 0usize;
+            while i < DRIVER_MANIFESTS.len() {
+                if DRIVER_MANIFESTS[i].0 == domain {
+                    if !unsafe { MANIFEST_OK[i] } {
+                        unsafe {
+                            MANIFEST_OK[i] = true;
+                        }
+                        print("init: driver manifest ");
+                        print(manifest.id);
+                        print(" abi=");
+                        print_u64(DRIVER_ABI_VERSION as u64);
+                        println(" ok");
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            true
+        }
+        ManifestAdmission::AbiMismatch { .. } => {
+            print("init: driver ");
+            print(manifest.id);
+            println(" abi mismatch");
+            false
+        }
+    }
+}
+
 /// 监督循环: 每轮检查一遍被监督域，缺谁补谁。
 ///
 /// **两连击去抖**: 一次「没有存活任务」只记一笔，下一轮仍是同样结果才重启。
@@ -228,6 +304,11 @@ pub fn run() {
     // 引导期能力审计 (②): 授权已在内核 `main.rs` 全部签发完毕, 这里按最小权限策略核对一遍,
     // 把"内核给了谁什么"落成可复核、可回归断言的启动日志 (marker `cap-audit:`)。
     audit();
+    // manifest ABI 准入：启动镜像由内核加载，init 无法阻止首次加载；这里先按 manifest
+    // 核对一遍并落一行日志，之后每次重启前再走同一道门（见监督循环）。
+    for (domain, _) in DRIVER_MANIFESTS.iter() {
+        let _ = manifest_gate(*domain);
+    }
     let mut restarts = 0u64;
     loop {
         for (i, &(domain, name)) in SUPERVISED.iter().enumerate() {
@@ -257,6 +338,13 @@ pub fn run() {
             }
             unsafe {
                 PENDING[i] = false;
+            }
+            // manifest ABI 不匹配: 拒绝重启（并确认后对该域彻底放弃，避免反复打印）。
+            if !manifest_gate(domain) {
+                unsafe {
+                    GAVE_UP[i] = true;
+                }
+                continue;
             }
             // 连续失败预算用尽: 真机上"盘上没有可挂的卷"会让文件服务秒退, 无限重启只会
             // 把日志刷爆并饿死 shell —— 到达上限后彻底放弃本域。

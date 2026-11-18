@@ -13,6 +13,10 @@ pub enum Class {
     Input,
     /// 无线网卡（WLAN station）。
     Wlan,
+    /// 有线网卡（virtio-net / e1000 / e1000e / r8169 等）。
+    Net,
+    /// 平台 / 管理类服务（无具体硬件功能类，如设备管理器）。
+    Platform,
 }
 
 /// 设备挂在哪条总线上。

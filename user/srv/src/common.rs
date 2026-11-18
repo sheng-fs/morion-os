@@ -29,10 +29,31 @@ pub const DEVMGR_DOMAIN: u64 = 28;
 /// 设备管理器 IPC tag（4 字节 ASCII）。
 ///   - `DLST` 列出全部已授权设备（写进请求方共享结果页，回复字节数）；
 ///   - `DINF` 查询一台设备详情（payload = [`DevInfoReq`]）；
-///   - `DPIN` 存活探测（回复 1）。
+///   - `DPIN` 存活探测（回复 1）；
+///   - `DCLM` 认领一台设备（payload = [`DevClaimReq`]）；
+///   - `DRLS` 释放本域的认领（payload = [`DevReleaseReq`]）；
+///   - `DSTA` 查询认领记录（payload = [`DevStatusReq`]，回写 [`ClaimRec`]）；
+///   - `DSCN` 手动重扫设备表并把新增设备追加为事件（回复新增数量）；
+///   - `DEVT` 取走（消费）当前热插拔事件（payload = [`DevListReq`]，回写 [`EventRec`] 数组）。
 pub const DEV_LIST_TAG: u64 = 0x444C_5354; // "DLST"
 pub const DEV_INFO_TAG: u64 = 0x4449_4E46; // "DINF"
 pub const DEV_PING_TAG: u64 = 0x4450_494E; // "DPIN"
+pub const DEV_CLAIM_TAG: u64 = 0x4443_4C4D; // "DCLM"
+pub const DEV_RELEASE_TAG: u64 = 0x4452_4C53; // "DRLS"
+pub const DEV_STATUS_TAG: u64 = 0x4453_5441; // "DSTA"
+pub const DEV_RESCAN_TAG: u64 = 0x4453_434E; // "DSCN"
+pub const DEV_EVENT_TAG: u64 = 0x4445_5654; // "DEVT"
+
+/// 设备认领名固定 16 字节（不足补 0；显示到第一个 NUL）。
+pub const DEV_CLAIM_NAME_BYTES: usize = 16;
+/// `DSTA` 回写的认领记录长度（字节）。
+pub const DEV_CLAIM_REC_BYTES: usize = 24;
+/// 一条热插拔事件记录长度（字节）。
+pub const DEV_EVENT_REC_BYTES: usize = 48;
+/// 事件队列容量（固定）。
+pub const DEV_EVENT_QUEUE_MAX: usize = 16;
+/// 事件类型：设备新增（当前唯一会投递的类型 —— 设备表没有撤销路径，不发 Removed）。
+pub const DEV_EVENT_ADDED: u8 = 1;
 
 /// `DLST` 请求载荷：调用方共享结果页的虚拟地址（服务端与调用方同址映射）。
 #[repr(C)]
@@ -51,6 +72,65 @@ pub struct DevInfoReq {
     pub _pad: u32,
     pub buf: u64,
 }
+
+/// `DCLM` 请求载荷：设备索引 + 认领名（24 字节）。
+///
+/// `owner_domain` **不在载荷里** —— 由服务端取 IPC 的 `from`（内核填写、不可伪造）。
+/// 同一域重复认领是幂等的（可借此更新名字）；已被**其他域**认领则拒绝。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DevClaimReq {
+    pub index: u32,
+    pub _pad: u32,
+    pub name: [u8; DEV_CLAIM_NAME_BYTES],
+}
+
+/// `DRLS` 请求载荷：设备索引（只有当前 owner 能释放）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DevReleaseReq {
+    pub index: u32,
+}
+
+/// `DSTA` 请求载荷：设备索引 + 认领记录的输出缓冲（16 字节）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DevStatusReq {
+    pub index: u32,
+    pub _pad: u32,
+    pub buf: u64,
+}
+
+/// 一条认领记录（`DSTA` 回写，24 字节）。未认领时 `owner_domain = 0`、`name` 全 0。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ClaimRec {
+    pub owner_domain: u64,
+    pub name: [u8; DEV_CLAIM_NAME_BYTES],
+}
+
+/// 一条热插拔事件（`DEVT` 回写，48 字节）。
+///
+/// 布局（小端）：
+/// ```text
+/// 0      kind u8        (DEV_EVENT_ADDED)
+/// 1..4   _pad [u8;3]
+/// 4..8   index u32      (该设备在设备管理器表里的索引)
+/// 8..48  dev DeviceRec  (40 字节，布局与 DLST/DINF 完全一致)
+/// ```
+/// 40 B `DeviceRec` 的对齐是 8，故用 3 字节 pad + 4 字节 `index` 正好把事件头撑到
+/// 8 字节，整条记录 48 字节、无尾部隐式填充。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct EventRec {
+    pub kind: u8,
+    pub _pad: [u8; 3],
+    pub index: u32,
+    pub dev: DeviceRec,
+}
+
+const _: () = assert!(core::mem::size_of::<ClaimRec>() == DEV_CLAIM_REC_BYTES);
+const _: () = assert!(core::mem::size_of::<EventRec>() == DEV_EVENT_REC_BYTES);
 
 /// 用户态固定数据区基址 (与内核约定): `USER_BASE + 8 MiB`。
 /// 布置在程序镜像 (自 `USER_BASE` 起, 随代码增长) 与用户栈 (`USER_BASE + 4 MiB`)

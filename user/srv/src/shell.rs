@@ -367,6 +367,11 @@ const COMMANDS: &[&str] = &[
     "lspci",
     "dev.list",
     "dev.info",
+    "dev.claim",
+    "dev.release",
+    "dev.status",
+    "dev.rescan",
+    "dev.events",
     "dmesg",
     "cd",
     "mkdir",
@@ -600,6 +605,11 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             println("  lspci          list PCI devices seen by the kernel (vendor:device:class)");
             println("  dev.list       list devices authorized by the kernel (device manager)");
             println("  dev.info <n>   show one authorized device by index");
+            println("  dev.claim <n> <name>  claim device n for this shell domain");
+            println("  dev.release <n>  release this domain's claim on device n");
+            println("  dev.status <n>   show device n's claim record (owner / name)");
+            println("  dev.rescan     re-enumerate devices and queue Added events");
+            println("  dev.events     drain the hotplug event queue");
             println(
                 "  dmesg [-d ms] [-a] [-g pat] [path]  console log; slow per-line by default (-d ms = delay, -a = full speed, -g pat = only lines containing pat), path = write to file",
             );
@@ -679,6 +689,11 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
         "lspci" => shell_lspci(),
         "dev.list" => shell_dev_list(),
         "dev.info" => shell_dev_info(arg),
+        "dev.claim" => shell_dev_claim(arg),
+        "dev.release" => shell_dev_release(arg),
+        "dev.status" => shell_dev_status(arg),
+        "dev.rescan" => shell_dev_rescan(),
+        "dev.events" => shell_dev_events(),
         "dmesg" => shell_dmesg(st, arg),
         "cd" => shell_cd(st, if arg.is_empty() { "/" } else { arg }),
         "mkdir" => shell_mkdir(st, arg),
@@ -1127,8 +1142,12 @@ fn shell_lspci() {
     }
 }
 
+/// `dev.list` 里「没取到认领记录」的哨兵：此时不打印 claim 列。
+const CLAIM_UNKNOWN: u64 = u64::MAX;
+
 /// 打印设备管理器的一条记录（`dev.list` / `dev.info` 共用）。
-fn print_dev_rec(idx: u64, d: &DeviceRec) {
+/// `claim_owner = CLAIM_UNKNOWN` 时不打印 claim 列。
+fn print_dev_rec(idx: u64, d: &DeviceRec, claim_owner: u64) {
     print_u64(idx);
     print(" owner=domain:");
     print_u64(d.owner_domain as u64);
@@ -1148,10 +1167,80 @@ fn print_dev_rec(idx: u64, d: &DeviceRec) {
     print_u64(d.dma_bytes);
     print(" msix=");
     print_u64(d.msix_vectors as u64);
+    if claim_owner != CLAIM_UNKNOWN {
+        print(" claim=");
+        if claim_owner == 0 {
+            print("-");
+        } else {
+            print_u64(claim_owner);
+        }
+    }
     println("");
 }
 
-/// `dev.list` — 经设备管理器（域 28）列出内核**已授权**设备。
+/// 按索引向设备管理器取一条设备记录。
+fn dev_fetch_info(index: u64) -> Option<DeviceRec> {
+    if index > u32::MAX as u64 {
+        return None;
+    }
+    let req = DevInfoReq {
+        index: index as u32,
+        _pad: 0,
+        buf: vfs::SHELL_RESULT_BUF,
+    };
+    let payload = unsafe {
+        core::slice::from_raw_parts(
+            &req as *const DevInfoReq as *const u8,
+            core::mem::size_of::<DevInfoReq>(),
+        )
+    };
+    let n = sys_call_payload(DEVMGR_DOMAIN, DEV_INFO_TAG, payload);
+    if n != DEVICE_REC_BYTES as u64 {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_unaligned(vfs::SHELL_RESULT_BUF as *const DeviceRec) })
+}
+
+/// 按索引取认领记录（未认领时 `owner_domain = 0`）。
+fn dev_fetch_claim(index: u64) -> Option<ClaimRec> {
+    if index > u32::MAX as u64 {
+        return None;
+    }
+    let req = DevStatusReq {
+        index: index as u32,
+        _pad: 0,
+        buf: vfs::SHELL_RESULT_BUF,
+    };
+    let payload = unsafe {
+        core::slice::from_raw_parts(
+            &req as *const DevStatusReq as *const u8,
+            core::mem::size_of::<DevStatusReq>(),
+        )
+    };
+    let n = sys_call_payload(DEVMGR_DOMAIN, DEV_STATUS_TAG, payload);
+    if n != DEV_CLAIM_REC_BYTES as u64 {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_unaligned(vfs::SHELL_RESULT_BUF as *const ClaimRec) })
+}
+
+/// 打印 16 字节定长认领名（到第一个 NUL 为止；不可打印字节显示为 '.'）。
+fn print_claim_name(name: &[u8; DEV_CLAIM_NAME_BYTES]) {
+    let mut i = 0usize;
+    while i < name.len() && name[i] != 0 {
+        let b = name[i];
+        let c = if (0x20..=0x7E).contains(&b) { b } else { b'.' };
+        let s = [c];
+        print(unsafe { core::str::from_utf8_unchecked(&s) });
+        i += 1;
+    }
+}
+
+/// `dev.list` — 经设备管理器（域 28）列出内核**已授权**设备，并补上 claim 列。
+///
+/// `DLST` 先把全部 40 B 记录写进结果页；为了给每行附认领者，这里按索引重取：
+/// `DSTA` 会把结果页开头 24 B 覆盖成 `ClaimRec`，故每条都先取认领、再用 `DINF`
+/// 重取该条设备记录（设备数最多 32，两次 IPC/台可以接受）。
 fn shell_dev_list() {
     let req = DevListReq {
         buf: vfs::SHELL_RESULT_BUF,
@@ -1172,11 +1261,16 @@ fn shell_dev_list() {
         return;
     }
     let count = (n as usize) / DEVICE_REC_BYTES;
-    let base = vfs::SHELL_RESULT_BUF as *const DeviceRec;
     let mut i = 0usize;
     while i < count {
-        let d = unsafe { core::ptr::read_unaligned(base.add(i)) };
-        print_dev_rec(i as u64, &d);
+        let owner = match dev_fetch_claim(i as u64) {
+            Some(c) => c.owner_domain,
+            None => CLAIM_UNKNOWN,
+        };
+        let Some(d) = dev_fetch_info(i as u64) else {
+            break;
+        };
+        print_dev_rec(i as u64, &d, owner);
         i += 1;
     }
     print("dev.list: ");
@@ -1190,26 +1284,183 @@ fn shell_dev_info(arg: &str) {
         println("dev.info: usage: dev.info <index>");
         return;
     };
-    let req = DevInfoReq {
+    match dev_fetch_info(index) {
+        Some(d) => print_dev_rec(index, &d, CLAIM_UNKNOWN),
+        None => {
+            print("dev.info: no such device ");
+            print_u64(index);
+            println("");
+        }
+    }
+}
+
+/// `dev.claim <n> <name>` — 以**本 shell 域**（域 8）的名义认领设备 `n`。
+fn shell_dev_claim(arg: &str) {
+    const USAGE: &str = "dev.claim: usage: dev.claim <index> <name>   (name <= 16 bytes)";
+    let mut it = arg.split_whitespace();
+    let (Some(index), Some(name)) = (it.next().and_then(parse_u64_dec), it.next()) else {
+        println(USAGE);
+        return;
+    };
+    if it.next().is_some() || index > u32::MAX as u64 {
+        println(USAGE);
+        return;
+    }
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > DEV_CLAIM_NAME_BYTES {
+        println(USAGE);
+        return;
+    }
+    let mut name_buf = [0u8; DEV_CLAIM_NAME_BYTES];
+    name_buf[..bytes.len()].copy_from_slice(bytes);
+    let req = DevClaimReq {
         index: index as u32,
         _pad: 0,
+        name: name_buf,
+    };
+    let payload = unsafe {
+        core::slice::from_raw_parts(
+            &req as *const DevClaimReq as *const u8,
+            core::mem::size_of::<DevClaimReq>(),
+        )
+    };
+    if sys_call_payload(DEVMGR_DOMAIN, DEV_CLAIM_TAG, payload) == 1 {
+        print("dev.claim: device ");
+        print_u64(index);
+        print(" claimed as ");
+        print_claim_name(&name_buf);
+        println("");
+    } else {
+        print("dev.claim: refused device ");
+        print_u64(index);
+        println(" (bad index, or already claimed by another domain)");
+    }
+}
+
+/// `dev.release <n>` — 只有当前 owner 能释放；其他域调用会被拒绝。
+fn shell_dev_release(arg: &str) {
+    let Some(index) = parse_u64_dec(arg.trim()) else {
+        println("dev.release: usage: dev.release <index>");
+        return;
+    };
+    if index > u32::MAX as u64 {
+        println("dev.release: usage: dev.release <index>");
+        return;
+    }
+    let req = DevReleaseReq {
+        index: index as u32,
+    };
+    let payload = unsafe {
+        core::slice::from_raw_parts(
+            &req as *const DevReleaseReq as *const u8,
+            core::mem::size_of::<DevReleaseReq>(),
+        )
+    };
+    if sys_call_payload(DEVMGR_DOMAIN, DEV_RELEASE_TAG, payload) == 1 {
+        print("dev.release: device ");
+        print_u64(index);
+        println(" released");
+    } else {
+        print("dev.release: refused device ");
+        print_u64(index);
+        println(" (not claimed, or not owned by this domain)");
+    }
+}
+
+/// `dev.status <n>` — 打印设备 `n` 的认领记录（owner / name）。
+fn shell_dev_status(arg: &str) {
+    let Some(index) = parse_u64_dec(arg.trim()) else {
+        println("dev.status: usage: dev.status <index>");
+        return;
+    };
+    match dev_fetch_claim(index) {
+        Some(c) if c.owner_domain == 0 => {
+            print("dev.status: ");
+            print_u64(index);
+            println(" unclaimed");
+        }
+        Some(c) => {
+            print("dev.status: ");
+            print_u64(index);
+            print(" claim=domain:");
+            print_u64(c.owner_domain);
+            print(" name=");
+            print_claim_name(&c.name);
+            println("");
+        }
+        None => {
+            print("dev.status: no such device ");
+            print_u64(index);
+            println("");
+        }
+    }
+}
+
+/// `dev.rescan` — 让设备管理器重扫内核设备表；新增设备进事件队列。
+fn shell_dev_rescan() {
+    let n = sys_call_payload(DEVMGR_DOMAIN, DEV_RESCAN_TAG, &[]);
+    if n == u64::MAX {
+        println("dev.rescan: device manager unavailable");
+        return;
+    }
+    print("dev.rescan: ");
+    print_u64(n);
+    println(" new device(s) queued as events");
+}
+
+/// `dev.events` — 取走（消费）当前热插拔事件队列。
+fn shell_dev_events() {
+    let req = DevListReq {
         buf: vfs::SHELL_RESULT_BUF,
     };
     let payload = unsafe {
         core::slice::from_raw_parts(
-            &req as *const DevInfoReq as *const u8,
-            core::mem::size_of::<DevInfoReq>(),
+            &req as *const DevListReq as *const u8,
+            core::mem::size_of::<DevListReq>(),
         )
     };
-    let n = sys_call_payload(DEVMGR_DOMAIN, DEV_INFO_TAG, payload);
-    if n != DEVICE_REC_BYTES as u64 {
-        print("dev.info: no such device ");
-        print_u64(index);
-        println("");
+    let n = sys_call_payload(DEVMGR_DOMAIN, DEV_EVENT_TAG, payload);
+    if n == u64::MAX {
+        println("dev.events: device manager unavailable");
         return;
     }
-    let d = unsafe { core::ptr::read_unaligned(vfs::SHELL_RESULT_BUF as *const DeviceRec) };
-    print_dev_rec(index, &d);
+    if n == 0 {
+        println("dev.events: queue empty");
+        return;
+    }
+    let count = (n as usize) / DEV_EVENT_REC_BYTES;
+    let base = vfs::SHELL_RESULT_BUF as *const EventRec;
+    let mut i = 0usize;
+    while i < count {
+        let ev = unsafe { core::ptr::read_unaligned(base.add(i)) };
+        print("ev ");
+        print_u64(i as u64);
+        print(" kind=");
+        if ev.kind == DEV_EVENT_ADDED {
+            print("added");
+        } else {
+            print_u64(ev.kind as u64);
+        }
+        print(" idx=");
+        print_u64(ev.index as u64);
+        print(" owner=domain:");
+        print_u64(ev.dev.owner_domain as u64);
+        print(" pci=");
+        print_hex_pad(ev.dev.bus as u64, 2);
+        print(":");
+        print_hex_pad(ev.dev.dev as u64, 2);
+        print(".");
+        print_hex_pad(ev.dev.func as u64, 1);
+        print(" id=");
+        print_hex_pad(ev.dev.vendor as u64, 4);
+        print(":");
+        print_hex_pad(ev.dev.device as u64, 4);
+        println("");
+        i += 1;
+    }
+    print("dev.events: ");
+    print_u64(count as u64);
+    println(" event(s)");
 }
 
 /// `ping6 <ipv6>`（或 `ping <ipv6>`）—— ICMPv6 echo，经协议栈走真实网卡。

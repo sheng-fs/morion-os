@@ -84,6 +84,18 @@
 - **文档**：dev-reference（syscall 74/75、#116）、roadmap-driver（D2c）、README、
   dev-workflow 同步。
 
+### 并行收口 Wave 3（设备 claim / 热插拔事件 / ABI 门禁）
+
+- **设备 claim（1D-1）**：devmgr 增加 `DCLM/DRLS/DSTA` 与固定 claim 表；只有
+  `DeviceRec.owner_domain` 能认领/释放，启动时按内核授权域自动 `kernel-grant` 认领；
+  shell 增加 `dev.status/claim/release`，`dev.list` 追加 `claim=<域>`。
+- **热插拔事件**：`DSCN` 手动重扫 + 16 条 `added` 事件队列，`DEVT` FIFO 消费；
+  明确只发 `added`（内核设备表没有撤销路径，`removed` 待设备撤销/复位）。
+- **init manifest 门禁**：`DRIVER_MANIFESTS` 覆盖 kbd/net/e1000e/e1000/wifi/devmgr；
+  启动与每次重启前做 `DRIVER_ABI_VERSION` 准入，不匹配拒绝重启并打印
+  `init: driver <id> abi mismatch`。
+- **文档**：shell-reference / roadmap-driver D1c / dev-reference #117 / README / CHANGELOG。
+
 ### 验证
 
 - `make fmt` / `make clippy` 全绿；内核单测 73 passed；libdevmodel 10 passed。

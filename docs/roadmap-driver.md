@@ -102,13 +102,26 @@
   - 用户侧 `user/libdevice/src/grant.rs` 的 `DeviceGrant::load()` 改为发 `SYS_DEVICE_GRANT` 后读回描述（libdevice 仍**零依赖**：本地编号 + 裸 `syscall` 指令）。**三个驱动（`block_srv` NVMe / `net_srv` / `virtio_blk_srv`）共用这一个入口，因此零改动即完成迁移**。
   - 验证：纯行为等价 —— 全量回归 `SELFTEST DONE`×1、`FAILED`/`PANIC` 0、`irq_cmds == cmds` 且 `poll_cmds = 0`、`NET1 … ARP reply OK`、`VBLK1 … sig=ok, rw=ok` 与改造前逐字一致；内核单测新增 3 条（`pci_addr` 编解码边界 / 设备选择 / INFO 打包）。
 
-### D1c — 设备管理器 1B（只读注册表）✅ 已完成
+### D1c — 设备管理器 1B/1D-1（注册表 + claim + 事件）✅ 已完成
 
 - **域 28 `devmgr_srv`**：`BOOT_DOMAINS` 28→29；`init` 监督；只持 `Capability::DeviceAdmin`，不持任何 `Mmio/Irq`。
 - **内核**：`device::grant()` 把已授权设备登记到固定 32 项表；`SYS_DEVICE_ENUM(73)` 按索引写回 40 B `DeviceRec`（owner/BDF/VID:PID/class/BAR/DMA/MSI-X），门禁 `DeviceAdmin`。
 - **用户态**：`devmgr_srv` 启动时枚举并打印 `devmgr: enumerated N device(s)`；IPC `DLST`/`DINF`/`DPIN`；shell `dev.list` / `dev.info <n>`。
-- **明确不做**：claim 策略、热插拔投递、manifest 持久化、DMA 池 —— 这些是 1C/1D。
-- **验证**：QEMU `dev.list` 列出 5 台已授权设备（NVMe / virtio-net / e1000e / e1000 / AHCI）；`cap-audit: domains=29 caps=128 violations=0`；全量回归绿。
+- **1D-1（claim / 事件）**：
+  - `DCLM` / `DRLS` / `DSTA`：`Claim { owner_domain, name[16] }` 固定表；**只有
+    `DeviceRec.owner_domain` 能认领/释放**，其它域（含 shell/guest）一律拒绝；
+    设备启动时按内核授权域建立 `kernel-grant` 初始认领。
+  - `DSCN`：手动重扫，按 `(owner,BDF,VID,PID)` 比较，把新设备追加为 `added` 事件；
+    `DEVT` 按 FIFO 取走并清空 16 条事件队列。
+  - shell：`dev.status/claim/release/rescan/events`；`dev.list` 追加 `claim=<域>`。
+  - **明确只发 `added`**：内核设备表没有撤销路径，无法区分“设备消失”与“尚未登记”；
+    `removed` 等设备撤销/复位路径落地后再补。
+- **init manifest 门禁**：`DRIVER_MANIFESTS` 覆盖 kbd(4)/net(16)/e1000e(22)/e1000(24)/
+  wifi(25)/devmgr(28)；启动与每次重启前 `admit(DRIVER_ABI_VERSION)`，不匹配拒绝重启。
+  这是 ABI 准入门禁，不是动态发现。
+- **验证**：QEMU `dev.list` 5 台；`dev.status 0` → `claim=domain:5 name=kernel-grant`；
+  shell `dev.claim 0 kbd` 被拒；`dev.rescan` 0 新增；`dev.events` 5 条 added；
+  `init: driver manifest <id> abi=1 ok` 6 行；全量回归绿，`cap-audit caps=129 violations=0`。
 
 ### N — 网络驱动（virtio-net，本批主线，**最先做**）
 

@@ -43,7 +43,9 @@ shell: type 'help' for commands
 | `dns` / `nslookup` | `dns <name>` | 解析 `<name>` 的 A 与 AAAA 记录各打印一行（走 slirp 内置 DNS `10.0.2.3`） |
 | `wifi` | `wifi [status\|scan\|connect <ssid> [psk]]` | 无线 station（`wifi_srv`，域 25）。本轮是**抽象层**：无 radio 时 `status` 报 `radio=0`、`scan` 返 0 条、`connect` 恒失败。真机接入前后命令接口不变 |
 | `lspci` | `lspci` | 列出启动期枚举到的 PCI 设备（Phase 0 / P0.3）：`bb:dd.f  vend=… dev=… class=…[:…:…] [bar0=0x…]`，经 `SYS_PCI_INFO(60)` 读内核只读快照。真机取证用：能看到"内核认得、但还没有驱动"的硬件 |
-| `dev.list` / `dev.info` | `dev.list` \| `dev.info <n>` | 经设备管理器（域 28）列出内核**已授权**的设备（owner/BDF/VID:PID/BAR/DMA/MSI-X）；`dev.info` 按索引查看一条 |
+| `dev.list` / `dev.info` | `dev.list` \| `dev.info <n>` | 经设备管理器（域 28）列出内核**已授权**的设备（owner/BDF/VID:PID/BAR/DMA/MSI-X/claim）；`dev.info` 按索引查看一条 |
+| `dev.status` / `dev.claim` / `dev.release` | `dev.status <n>` \| `dev.claim <n> <name>` \| `dev.release <n>` | 查看/认领/释放设备。只有内核授权域（`owner_domain`）能成功；shell 调用驱动设备会被拒绝（预期） |
+| `dev.rescan` / `dev.events` | `dev.rescan` \| `dev.events` | 手动重扫内核设备表并排队 `added` 事件；`dev.events` 取走并清空事件队列 |
 | `pkg` | `pkg build\|install\|remove\|list\|info\|generations\|rollback\|switch\|activate\|gc\|selftest` | Nix 式包管理：`.mpk` 构建/安装、代际切换/回滚、引用 GC；`activate` 把当前代际的 `bin/*` 链接到 `/mfs/apps` |
 | `dmesg` | `dmesg [-d ms] [-a] [-g pat] [path]` | 打印 / 导出控制台日志（Phase 0 / P0.1）：默认逐行慢打（便于 `Ctrl+C` 中止），`-d ms` 调行间延迟、`-a` 全速、`-g pat` 只打含该子串的行并报匹配行数；带 `path` 则把日志写入文件（如 `dmesg /boot.log`）。日志在内核 64 KiB 环形缓冲里，满了挤掉最老 —— 真机（无串口）靠它把日志带出机器 |
 | `cd` | `cd [path]` | 切换工作目录，默认 `/` |
@@ -292,6 +294,16 @@ lspci: 9 device(s)
 
 - `dev.info <n>`：按 `dev.list` 的索引查看单条记录。
 - 服务不可达：`dev.list: device manager unavailable`。
+
+**claim（1D）**：`dev.status <n>` 查看认领，`dev.claim <n> <name>` / `dev.release <n>`
+由设备管理器（域 28）处理。认领规则是**内核授权域才能认领/释放**：`DeviceRec.owner_domain`
+就是唯一合法 owner。因此 shell（域 8）对驱动设备执行 `dev.claim` 会被拒绝——这是预期
+行为，不是 bug；它用来验证“claim 不是重新分配 MMIO 的入口”。设备启动时自动按
+`owner_domain` 建立 `kernel-grant` 初始认领。
+
+**热插拔（1D）**：`dev.rescan` 重新枚举内核设备表，把新设备追加为 `added` 事件；
+`dev.events` 按 FIFO 取走并清空事件队列。当前内核设备表只有追加路径，所以**只发
+`added`，不发 `removed`**；真正的 PCIe 热插拔等设备撤销/复位路径落地后再补。
 
 ### `pkg`
 

@@ -146,11 +146,11 @@ All traditional kernel functionality runs as independent user-space processes:
 
 | Service | Responsibility | Status |
 |---------|---------------|--------|
-| Filesystem Service | original **MorionFS v2** (primary), FAT32 (incl. VFAT long names), tmpfs, ext2 (read + limited write), exFAT (read + write), unified via libvfs | ✅ Implemented (ext2 read + limited write / exFAT read-write) |
+| Filesystem Service | original **MorionFS v9** (primary), FAT32 (incl. VFAT long names), tmpfs, ext2 (read + limited write), exFAT (read + write), unified via libvfs | ✅ Implemented (ext2 read + limited write / exFAT read-write) |
 | Device Service | Block device (NVMe driver), keyboard driver, interrupt dispatch | ✅ Partial |
-| Device Manager | `devmgr_srv` (domain 28): kernel-granted device registry, `dev.list` / `dev.info`, 40 B `DeviceRec`; **read-only in 1B** (claim/hotplug/persistence planned) | 🚧 In progress |
+| Device Manager | `devmgr_srv` (domain 28): kernel-granted device registry, 40 B `DeviceRec`, owner-only claim/release, manual `rescan` + `added` event queue, `dev.list/info/status/claim/release/rescan/events`; claim persistence and `removed` events planned | 🚧 In progress |
 | Shell Service | Command-line interpreter + unified directory tree / runtime mounting | ✅ Implemented |
-| Network Stack | User-space TCP/IP, zero-copy shared memory | ⏳ Planned |
+| Network Stack | `netstack_srv` (domain 21) TCP/IP + socket service, `net_srv` virtio-net, e1000e/e1000/r8169, in-guest httpd | ✅ Partial (TCP subset, no congestion control) |
 | Security / Audit | Authentication, policy engine, intrusion detection | ⏳ Planned |
 | Enclave Manager | Enclave lifecycle, log streams, migration & suspend | ⏳ Planned |
 | Package Manager | Nix-style store, `.mpk` build/install, generations, atomic switch/rollback, reference GC, `/mfs/apps` activation | ✅ Partial (remote repo/signing planned) |
