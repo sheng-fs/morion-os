@@ -50,7 +50,7 @@
 - **设备 bring-up 曾是内核专属**（D1 已解决）：原 `kernel/src/nvme.rs` 写死了"DMA 7 页 / BAR0 4 页 / 3 条 MSI-X / 配置结构 + 约定虚拟地址" —— 加新驱动**必须改内核**。现已抽成通用 [`device.rs`](../kernel/src/device.rs)（`DeviceGrant` + `grant()`），NVMe 只剩一条声明式需求。
 - **没有通用 DMA 池原语**：内核直接 `frame_allocator` 分配物理连续帧、写进设备配置结构交出去；用户驱动没有"申请物理连续 DMA 缓冲"的正规通道。
 - **没有 I/O 端口通道**：无 `SYS_IO_IN/OUT`，无 I/O 端口能力 —— 纯 port-mapped 设备（如部分旧网卡/串口）无从下手。**→ 已由 D0 补上**：`Capability::IoPort(base, len)` + 既有 `SYS_PORT_*`（22–25）门禁。
-- **没有设备注册表 / 资源描述标准**：设备命名、BAR 资源、IRQ 的"标准化描述"不存在。**→ 资源描述标准已由 D1/D1b 补上**：`DeviceGrant` 即标准化描述（BAR + 连续 DMA 块 + MSI-X 参数 + `label` 命名），D1b 又加了域→设备绑定表（`domain → bus/dev/func`）。
+- **没有设备注册表 / 资源描述标准**：设备命名、BAR 资源、IRQ 的"标准化描述"不存在。**→ 资源描述标准已由 D1/D1b 补上**：`DeviceGrant` 即标准化描述（BAR + 连续 DMA 块 + MSI-X 参数 + `label` 命名），D1b 又加了域→设备绑定表（`domain → bus/dev/func`）。**→ 1B 已落地只读注册表**：`devmgr_srv`(28) + `SYS_DEVICE_ENUM(73)` + `dev.list/dev.info`；claim / 热插拔 / 持久化仍缺（1C/1D）。
 - **域号扩容**（N0 / D3 已做）：`domain::BOOT_DOMAINS` 原为 16，0..15 全部分配（block=5 / fat32=6 /
   app=7 / shell=8 / mount=9 / tmpfs=10 / mfs=11 / ext2=12 / exfat=13 / init=14 / gfx=15）。**N0** 扩到
   **17** 给 `net_srv`(16) 腾号、**D3** 扩到 **18** 给 `virtio_blk_srv`(17) 腾号、**D4** 扩到 **19** 给
@@ -101,6 +101,14 @@
   - **资源仍在 boot 期由声明式 `grant()` 一次性备好**（域号是 ABI 且域在 boot 期即建好，运行期重复分配会与既有映射冲突）；运行期 syscall 提供的是**申请 + 门禁 + 幂等确认**的完整语义，`main.rs` 的 `device::grant` 声明**不变**。
   - 用户侧 `user/libdevice/src/grant.rs` 的 `DeviceGrant::load()` 改为发 `SYS_DEVICE_GRANT` 后读回描述（libdevice 仍**零依赖**：本地编号 + 裸 `syscall` 指令）。**三个驱动（`block_srv` NVMe / `net_srv` / `virtio_blk_srv`）共用这一个入口，因此零改动即完成迁移**。
   - 验证：纯行为等价 —— 全量回归 `SELFTEST DONE`×1、`FAILED`/`PANIC` 0、`irq_cmds == cmds` 且 `poll_cmds = 0`、`NET1 … ARP reply OK`、`VBLK1 … sig=ok, rw=ok` 与改造前逐字一致；内核单测新增 3 条（`pci_addr` 编解码边界 / 设备选择 / INFO 打包）。
+
+### D1c — 设备管理器 1B（只读注册表）✅ 已完成
+
+- **域 28 `devmgr_srv`**：`BOOT_DOMAINS` 28→29；`init` 监督；只持 `Capability::DeviceAdmin`，不持任何 `Mmio/Irq`。
+- **内核**：`device::grant()` 把已授权设备登记到固定 32 项表；`SYS_DEVICE_ENUM(73)` 按索引写回 40 B `DeviceRec`（owner/BDF/VID:PID/class/BAR/DMA/MSI-X），门禁 `DeviceAdmin`。
+- **用户态**：`devmgr_srv` 启动时枚举并打印 `devmgr: enumerated N device(s)`；IPC `DLST`/`DINF`/`DPIN`；shell `dev.list` / `dev.info <n>`。
+- **明确不做**：claim 策略、热插拔投递、manifest 持久化、DMA 池 —— 这些是 1C/1D。
+- **验证**：QEMU `dev.list` 列出 5 台已授权设备（NVMe / virtio-net / e1000e / e1000 / AHCI）；`cap-audit: domains=29 caps=128 violations=0`；全量回归绿。
 
 ### N — 网络驱动（virtio-net，本批主线，**最先做**）
 

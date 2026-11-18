@@ -16,6 +16,8 @@ pub mod common;
 pub mod app;
 #[cfg(feature = "svc-block_srv")]
 pub mod block_srv;
+#[cfg(feature = "svc-devmgr_srv")]
+pub mod devmgr_srv;
 #[cfg(feature = "svc-echo")]
 pub mod echo;
 #[cfg(feature = "svc-exfat_srv")]

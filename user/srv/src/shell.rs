@@ -235,12 +235,12 @@ static mut PATH_BUF: [u8; PATH_MAX] = [0u8; PATH_MAX];
 /// 而用户习惯直接敲 `run calc`，所以要能补全目录与 `.mex` 后缀。
 static mut APP_BUF: [u8; PATH_MAX] = [0u8; PATH_MAX];
 
-/// 拼一个应用候选路径 `/apps/<name><suffix>`，写入静态缓冲。
-fn app_candidate(name: &str, suffix: &str) -> Option<&'static str> {
+/// 拼一个应用候选路径 `<prefix><name><suffix>`，写入静态缓冲。
+fn app_candidate(prefix: &str, name: &str, suffix: &str) -> Option<&'static str> {
     unsafe {
         let buf = &mut *core::ptr::addr_of_mut!(APP_BUF);
         let mut n = 0usize;
-        for part in ["/apps/", name, suffix] {
+        for part in [prefix, name, suffix] {
             let b = part.as_bytes();
             if n + b.len() > buf.len() {
                 return None;
@@ -365,6 +365,8 @@ const COMMANDS: &[&str] = &[
     "nslookup",
     "wifi",
     "lspci",
+    "dev.list",
+    "dev.info",
     "dmesg",
     "cd",
     "mkdir",
@@ -420,6 +422,7 @@ pub fn run() {
         || sys_share_page(vfs::SHELL_RESULT_BUF, vfs::MFS_DOMAIN) != 1
         || sys_share_page(vfs::SHELL_RESULT_BUF, vfs::EXT2_DOMAIN) != 1
         || sys_share_page(vfs::SHELL_RESULT_BUF, vfs::EXFAT_DOMAIN) != 1
+        || sys_share_page(vfs::SHELL_RESULT_BUF, DEVMGR_DOMAIN) != 1
     {
         println("shell: share result buf FAILED");
         return;
@@ -492,6 +495,8 @@ pub fn run() {
     // 挂载点 `/etc` 由镜像构建时预创建（见 Makefile 的 ESP 目录），运行期不再 mkdir：
     // 真机启动早期文件服务可能正忙，逐目录探测会把 shell 卡在 SYS_CALL 上。
     shell_setup_accounts(true);
+    // 启动项集成：把当前包代际的 `bin/*` 链接到 `/mfs/apps`；没有 profile 时静默跳过。
+    let _ = pkg::activate(false);
 
     // 启动会话是**命名系统主体** `system:init`（安装/维护模式），不是 uid 0。
     // 它的权威来自 `init` 的显式绑定与 `role:all` 的 grant；登录后由 `login` 重绑。
@@ -593,6 +598,8 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
                 "  wifi [status|scan|connect <ssid> [psk]]  wireless station (abstraction layer)",
             );
             println("  lspci          list PCI devices seen by the kernel (vendor:device:class)");
+            println("  dev.list       list devices authorized by the kernel (device manager)");
+            println("  dev.info <n>   show one authorized device by index");
             println(
                 "  dmesg [-d ms] [-a] [-g pat] [path]  console log; slow per-line by default (-d ms = delay, -a = full speed, -g pat = only lines containing pat), path = write to file",
             );
@@ -630,6 +637,7 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             println("  pkg generations  list kept generations");
             println("  pkg rollback   switch to the previous generation");
             println("  pkg switch <N>  switch to generation N");
+            println("  pkg activate   link the current generation's binaries into /mfs/apps");
             println("  pkg gc         delete store paths no generation references");
             println("  pkg selftest   run the package-manager end-to-end self test");
             println(
@@ -669,6 +677,8 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
         "dns" | "nslookup" => shell_dns(arg),
         "wifi" => shell_wifi(arg),
         "lspci" => shell_lspci(),
+        "dev.list" => shell_dev_list(),
+        "dev.info" => shell_dev_info(arg),
         "dmesg" => shell_dmesg(st, arg),
         "cd" => shell_cd(st, if arg.is_empty() { "/" } else { arg }),
         "mkdir" => shell_mkdir(st, arg),
@@ -1115,6 +1125,91 @@ fn shell_lspci() {
         print_u64(n);
         println(" device(s)");
     }
+}
+
+/// 打印设备管理器的一条记录（`dev.list` / `dev.info` 共用）。
+fn print_dev_rec(idx: u64, d: &DeviceRec) {
+    print_u64(idx);
+    print(" owner=domain:");
+    print_u64(d.owner_domain as u64);
+    print(" pci=");
+    print_hex_pad(d.bus as u64, 2);
+    print(":");
+    print_hex_pad(d.dev as u64, 2);
+    print(".");
+    print_hex_pad(d.func as u64, 1);
+    print(" id=");
+    print_hex_pad(d.vendor as u64, 4);
+    print(":");
+    print_hex_pad(d.device as u64, 4);
+    print(" bar=0x");
+    print_hex(d.bar0);
+    print(" dma=");
+    print_u64(d.dma_bytes);
+    print(" msix=");
+    print_u64(d.msix_vectors as u64);
+    println("");
+}
+
+/// `dev.list` — 经设备管理器（域 28）列出内核**已授权**设备。
+fn shell_dev_list() {
+    let req = DevListReq {
+        buf: vfs::SHELL_RESULT_BUF,
+    };
+    let payload = unsafe {
+        core::slice::from_raw_parts(
+            &req as *const DevListReq as *const u8,
+            core::mem::size_of::<DevListReq>(),
+        )
+    };
+    let n = sys_call_payload(DEVMGR_DOMAIN, DEV_LIST_TAG, payload);
+    if n == u64::MAX {
+        println("dev.list: device manager unavailable");
+        return;
+    }
+    if n == 0 {
+        println("dev.list: no devices");
+        return;
+    }
+    let count = (n as usize) / DEVICE_REC_BYTES;
+    let base = vfs::SHELL_RESULT_BUF as *const DeviceRec;
+    let mut i = 0usize;
+    while i < count {
+        let d = unsafe { core::ptr::read_unaligned(base.add(i)) };
+        print_dev_rec(i as u64, &d);
+        i += 1;
+    }
+    print("dev.list: ");
+    print_u64(count as u64);
+    println(" device(s)");
+}
+
+/// `dev.info <n>` — 经设备管理器查询第 `n` 台已授权设备。
+fn shell_dev_info(arg: &str) {
+    let Some(index) = parse_u64_dec(arg.trim()) else {
+        println("dev.info: usage: dev.info <index>");
+        return;
+    };
+    let req = DevInfoReq {
+        index: index as u32,
+        _pad: 0,
+        buf: vfs::SHELL_RESULT_BUF,
+    };
+    let payload = unsafe {
+        core::slice::from_raw_parts(
+            &req as *const DevInfoReq as *const u8,
+            core::mem::size_of::<DevInfoReq>(),
+        )
+    };
+    let n = sys_call_payload(DEVMGR_DOMAIN, DEV_INFO_TAG, payload);
+    if n != DEVICE_REC_BYTES as u64 {
+        print("dev.info: no such device ");
+        print_u64(index);
+        println("");
+        return;
+    }
+    let d = unsafe { core::ptr::read_unaligned(vfs::SHELL_RESULT_BUF as *const DeviceRec) };
+    print_dev_rec(index, &d);
 }
 
 /// `ping6 <ipv6>`（或 `ping <ipv6>`）—— ICMPv6 echo，经协议栈走真实网卡。
@@ -2170,12 +2265,15 @@ fn shell_run(st: &ShellState, arg: &str) {
     // 真机镜像把预装应用放在 `/apps/` 下；`run calc` 这种裸名字额外试
     // `/apps/<name>.mex` 与 `/apps/<name>`，避免用户必须记住完整路径。
     if dom.is_none() && !arg.contains('/') {
-        for suffix in [".mex", ""] {
-            if let Some(p) = app_candidate(arg, suffix) {
-                dom = morion::exec::spawn_file(p);
-                if dom.is_some() {
-                    used = p;
-                    break;
+        // `/apps` 是镜像预装应用；`/mfs/apps` 是包管理器当前代际的激活目录。
+        'search: for prefix in ["/apps/", "/mfs/apps/"] {
+            for suffix in [".mex", ""] {
+                if let Some(p) = app_candidate(prefix, arg, suffix) {
+                    dom = morion::exec::spawn_file(p);
+                    if dom.is_some() {
+                        used = p;
+                        break 'search;
+                    }
                 }
             }
         }

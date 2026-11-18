@@ -134,6 +134,11 @@ pub const SYS_PRINCIPAL_INFO: u64 = 70;
 pub const SYS_PRINCIPAL_BIND: u64 = 71;
 /// 查询指定域的主体集合：`a1` = 域号、`a2` = 缓冲 (4 × u64)，需 `Capability::Identity`。
 pub const SYS_PRINCIPAL_OF: u64 = 72;
+/// 枚举一台**已授权设备**（设备管理器 1B）: `a1` = 索引、`a2` = 40 字节缓冲。
+///
+/// 成功返回 1 并把固定记录写入缓冲；无权限 / 越界 / 缓冲非法返回 0。
+/// 需 `Capability::DeviceAdmin`（只授予 devmgr_srv）；记录布局见 [`DeviceRec`]。
+pub const SYS_DEVICE_ENUM: u64 = 73;
 /// 读一台 PCI 设备记录 (Phase 0 / P0.3): `a1` = 索引、`a2` = 缓冲 (3 个 u64)。
 pub const SYS_PCI_INFO: u64 = 60;
 /// ACPI S5 软关机 (真机 P0): 无参; 需 `Capability::Spawn`。
@@ -604,6 +609,8 @@ pub const CAP_KIND_NET: u64 = 7;
 pub const CAP_KIND_IDENTITY: u64 = 8;
 /// `IdentityBind`: 绑定域主体集，无参数（只授予 `init` / 身份服务；`shell` 过渡持有）。
 pub const CAP_KIND_IDENTITY_BIND: u64 = 9;
+/// `DeviceAdmin`: 枚举已授权设备（`SYS_DEVICE_ENUM`），无参数。
+pub const CAP_KIND_DEVICE_ADMIN: u64 = 10;
 
 /// 「能力随 IPC 传递」: 把自己**持有**的能力委派给目标域 `to`, 成功返回 1。
 ///
@@ -659,6 +666,52 @@ pub fn sys_log_read(start: u64, dst: &mut [u8]) -> usize {
             start,
         ) as usize
     }
+}
+
+/// 设备管理器记录长度（字节，与内核 `device::DEVICE_REC_BYTES` 一致）。
+pub const DEVICE_REC_BYTES: usize = 40;
+/// 设备管理器一次可枚举的设备上限（与内核 `device::DEVICE_TABLE_MAX` 一致）。
+pub const DEVICE_MAX: usize = 32;
+
+/// 一条**已授权设备**的固定描述（`SYS_DEVICE_ENUM` 回写 / 设备管理器 IPC 载荷）。
+///
+/// 布局（小端，共 40 字节）:
+/// ```text
+/// 0..4   owner_domain u32
+/// 4      bus u8
+/// 5      dev u8
+/// 6      func u8
+/// 7      class_code u8
+/// 8..10  vendor u16
+/// 10..12 device u16
+/// 12     msix_vectors u8
+/// 13..16 reserved [u8;3]
+/// 16..24 bar0 u64        (被授权的 BAR 物理基址)
+/// 24..32 bar0_len u64    (BAR 窗口字节数)
+/// 32..40 dma_bytes u64   (DMA 块字节数)
+/// ```
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DeviceRec {
+    pub owner_domain: u32,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub class_code: u8,
+    pub vendor: u16,
+    pub device: u16,
+    pub msix_vectors: u8,
+    pub _pad: [u8; 3],
+    pub bar0: u64,
+    pub bar0_len: u64,
+    pub dma_bytes: u64,
+}
+
+/// 枚举第 `index` 台已授权设备到 `buf`；成功返回 `true`。
+///
+/// 需 `Capability::DeviceAdmin`（内核只授予 `devmgr_srv`）。越界 / 无权限返回 `false`。
+pub fn sys_device_enum(index: u64, buf: &mut [u8; DEVICE_REC_BYTES]) -> bool {
+    unsafe { syscall(SYS_DEVICE_ENUM, index, buf.as_mut_ptr() as u64, 0) == 1 }
 }
 
 /// 读第 `i` 台 PCI 设备记录 `[ids, 位置+class, bar0]`; 越界返回 `None` (Phase 0 / P0.3)。

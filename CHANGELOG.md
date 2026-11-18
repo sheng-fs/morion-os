@@ -56,13 +56,30 @@
 - 文档现状同步：shell-reference、app-dev-guide、commands、architecture、README、
   roadmap 的历史标注；design-permissions / plan-fs-streams 明确标记为历史。
 
+### 并行收口 Wave 1（设备管理器 / 包管理 / CI）
+
+- **驱动 manifest/ABI**：`libdevmodel` 新增 `DriverManifest` / `DRIVER_ABI_VERSION=1`
+  与 `DeviceEvent` / `DeviceEventQueue`（固定容量、溢出保留最新事件）。
+- **设备管理器 1B**：新增引导域 28 `devmgr_srv`（`BOOT_DOMAINS` 28→29）；
+  `SYS_DEVICE_ENUM(73)` + `Capability::DeviceAdmin`（kind 10，仅域 28）；
+  40 B `DeviceRec`（owner/BDF/VID:PID/class/BAR/DMA/MSI-X）；IPC `DLST/DINF/DPIN`；
+  shell `dev.list` / `dev.info`。本轮**只读注册表**，claim/热插拔/持久化留 1C/1D。
+- **包管理 v1 激活**：`pkg activate` 把当前代际的 `bin/*` 链接到 `/mfs/apps`；
+  `install/remove/switch/rollback` 后自动激活；shell 启动时静默激活；`run` 查找顺序
+  增加 `/mfs/apps`；`pkg selftest` 增加激活断言。
+- **CI 矩阵**：新增 `scripts/ci-matrix.sh`（`--build-only` / `--full` / `--only`；
+  default/nogui/safe/install 变体；日志在 `build/ci-matrix/`，失败非零退出）。
+- **文档**：README / roadmap-driver / dev-reference / shell-reference / app-dev-guide /
+  dev-workflow 同步 1B/3A/4A 现状。
+
 ### 验证
 
-- `make fmt` / `make clippy` 全绿；内核单测 69 passed（删除 3 个 uid/gid 用例）。
+- `make fmt` / `make clippy` 全绿；内核单测 70 passed；libdevmodel 10 passed。
+- `bash scripts/ci-matrix.sh --build-only`：default / nogui / safe / install 四变体 PASS。
 - QEMU 全量回归 `REGRESS_EXIT=0`：FS-13 改为 grant/revoke + GC 持久性；
   FS-34..37 改为 principal 语义（无 grant → `EPERM`、授权可读、非属主授权/撤销 → `EPERM`、
   `ENOENT` 可区分）；SEC-1..10 先测出 `1110011011`（SEC-4/5/8 被突破），加固后
-  `1111111111`；`cap-audit: domains=28 caps=127 violations=0`。
+  `1111111111`；`cap-audit: domains=29 caps=128 violations=0`；`devmgr: enumerated 7 device(s)`。
 - **提示**：`make iso` 不构建 `hello.mex`，跑回归前需 `make hello`。
 
 ## [Unreleased] — 2026-11-15

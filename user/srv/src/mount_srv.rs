@@ -29,7 +29,7 @@ const MOUNT_PREFIX_MAX: usize = 24;
 ///
 /// 只作为**引导早期**的回退: `init` 还没执行主体绑定时, 文件服务已经可能来挂载
 /// 额外卷 (`mfs_srv` 启动时就做)。那时按静态域号放行; 绑定完成后一律按主体判定。
-const MOUNT_BOOT_DOMAINS: u64 = 28;
+const MOUNT_BOOT_DOMAINS: u64 = 29;
 
 /// 请求者是否能改全局命名空间。
 ///

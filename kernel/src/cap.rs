@@ -57,6 +57,12 @@ pub enum Capability {
     /// 落地前只持有它来重绑**自己**。`mfs_srv` / `mount_srv` / `fat32_srv`
     /// 只需要只读的 [`Capability::Identity`]，不持有本能力。
     IdentityBind,
+    /// 枚举**已授权设备**的能力（`SYS_DEVICE_ENUM`，设备管理器 1B）。
+    ///
+    /// 无参数，只授予设备管理器 `devmgr_srv`（域 28）。它看到的是内核在
+    /// `device::grant()` 时登记的设备描述表，而不是任意 PCI 设备 —— 最小特权：
+    /// 能列出"给了谁什么"，不代表能 claim / 访问设备。
+    DeviceAdmin,
 }
 
 /// 每域能力槽数量。
@@ -100,6 +106,8 @@ pub const CAP_KIND_NET: u64 = 7;
 pub const CAP_KIND_IDENTITY: u64 = 8;
 /// `IdentityBind`: 绑定域主体集 (`SYS_PRINCIPAL_BIND`)，无参数。
 pub const CAP_KIND_IDENTITY_BIND: u64 = 9;
+/// `DeviceAdmin`: 枚举已授权设备 (`SYS_DEVICE_ENUM`)，无参数。
+pub const CAP_KIND_DEVICE_ADMIN: u64 = 10;
 
 /// 把 `SYS_CAP_SEND` 的 `(kind, arg)` 解码成 `Capability`; 未知 `kind` 或
 /// `arg` 越界返回 `None`。
@@ -117,6 +125,7 @@ pub fn decode(kind: u64, arg: u64) -> Option<Capability> {
         CAP_KIND_FB => Some(Capability::Fb),
         CAP_KIND_IDENTITY => Some(Capability::Identity),
         CAP_KIND_IDENTITY_BIND => Some(Capability::IdentityBind),
+        CAP_KIND_DEVICE_ADMIN => Some(Capability::DeviceAdmin),
         // `IoPort`: `(base << 16) | len`。要求 len != 0、base/len 各占 16 位，
         // 且 `base + len <= 0x1_0000`（区间不越过端口空间末尾，否则永远匹配不上）。
         CAP_KIND_IO_PORT if arg >> 32 == 0 && arg & 0xFFFF != 0 => {
@@ -157,6 +166,7 @@ pub fn pack_audit(cap: Capability) -> u64 {
         Capability::Fb => (CAP_KIND_FB, 0),
         Capability::Identity => (CAP_KIND_IDENTITY, 0),
         Capability::IdentityBind => (CAP_KIND_IDENTITY_BIND, 0),
+        Capability::DeviceAdmin => (CAP_KIND_DEVICE_ADMIN, 0),
         Capability::IoPort(base, len) => (CAP_KIND_IO_PORT, ((base as u64) << 16) | len as u64),
         Capability::Net(lo, hi) => (CAP_KIND_NET, ((lo as u64) << 16) | hi as u64),
     };
@@ -698,6 +708,16 @@ mod tests {
         assert_eq!(
             decode(CAP_KIND_IDENTITY_BIND, 0),
             Some(Capability::IdentityBind)
+        );
+        // 设备管理能力: 无参数; 种类 10 → 打包成 `11 << 56`。
+        assert_eq!(pack_audit(Capability::DeviceAdmin), 11 << 56);
+        assert_eq!(
+            decode(CAP_KIND_DEVICE_ADMIN, 0),
+            Some(Capability::DeviceAdmin)
+        );
+        assert_eq!(
+            decode(CAP_KIND_DEVICE_ADMIN, 123),
+            Some(Capability::DeviceAdmin)
         );
 
         // 解出 `种类 + 1` 与参数后应能还原 (与 `decode` 的 `IoPort` 编码一致)。

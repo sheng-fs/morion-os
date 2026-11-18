@@ -148,11 +148,12 @@ All traditional kernel functionality runs as independent user-space processes:
 |---------|---------------|--------|
 | Filesystem Service | original **MorionFS v2** (primary), FAT32 (incl. VFAT long names), tmpfs, ext2 (read + limited write), exFAT (read + write), unified via libvfs | ✅ Implemented (ext2 read + limited write / exFAT read-write) |
 | Device Service | Block device (NVMe driver), keyboard driver, interrupt dispatch | ✅ Partial |
+| Device Manager | `devmgr_srv` (domain 28): kernel-granted device registry, `dev.list` / `dev.info`, 40 B `DeviceRec`; **read-only in 1B** (claim/hotplug/persistence planned) | 🚧 In progress |
 | Shell Service | Command-line interpreter + unified directory tree / runtime mounting | ✅ Implemented |
 | Network Stack | User-space TCP/IP, zero-copy shared memory | ⏳ Planned |
 | Security / Audit | Authentication, policy engine, intrusion detection | ⏳ Planned |
 | Enclave Manager | Enclave lifecycle, log streams, migration & suspend | ⏳ Planned |
-| Package Manager | Nix-style declarative builds, atomic switching, version rollback | ⏳ Planned |
+| Package Manager | Nix-style store, `.mpk` build/install, generations, atomic switch/rollback, reference GC, `/mfs/apps` activation | ✅ Partial (remote repo/signing planned) |
 | GUI Service | Acrylic translucent desktop, highly customizable (`gfx_srv` framebuffer / text console / drawing primitives implemented, desktop environment not started) | 🚧 In progress |
 | Audio / IME / Container / Time / Power / Log / Config | System infrastructure services | ⏳ Planned |
 | AI capability registration / gateway service | Application capability registration & discovery, AI call authorization and auditing | 📐 Spec defined (see [app-dev-guide.md](./docs/app-dev-guide.md) §9) |

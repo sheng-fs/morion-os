@@ -79,3 +79,9 @@ impl<const N: usize> DeviceEventQueue<N> {
         event
     }
 }
+
+impl<const N: usize> Default for DeviceEventQueue<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}

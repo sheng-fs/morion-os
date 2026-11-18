@@ -394,6 +394,7 @@ let bytes = unsafe { core::slice::from_raw_parts(page as *const u8, 12) };
 | netstack_srv (21) | 用户态网络协议栈 + socket 服务 | `NETS_REQ_TAG("NSTK")` 请求（UDP socket + TCP socket + `TLISTEN/TACCEPT`）→ ARP/IPv4/ICMP/UDP/TCP → 经帧级 IPC（`net_srv`/`e1000e_srv`）收发裸以太帧；端口归属用 `SYS_NET_OWNER` 核对，连接带**归属域** |
 | e1000e_srv (22) | e1000e（Intel 82574L）用户态驱动 | `DeviceGrant::load()` → MMIO 复位 → 从 RAL/RAH 读 MAC → 建传统 RX/TX 描述符环 → 与 `netstack_srv` 做帧级 IPC（同一个 `NetReq` 契约） |
 | httpd_srv (23) | 客户机内建 HTTP 服务 | `morion::net::tcp_listen(80)` + `tcp_accept` 循环 → 收请求、回固定响应、关连接；内核授 `Net(80,80)` |
+| devmgr_srv (28) | 设备管理器 1B（只读注册表） | 启动时 `SYS_DEVICE_ENUM(73)`（门禁 `DeviceAdmin`）枚举内核已授权设备 → 固定 40 B `DeviceRec`；IPC `DLST` 列表 / `DINF` 详情 / `DPIN` 存活；shell `dev.list` / `dev.info`。不做 claim/热插拔/持久化 |
 
 > libvfs 对每个路径先向 mount_srv 查询，再由 fd 高 32 位的服务域字段路由后续
 > `read/write/readdir/close`。应用只看到单一根 `/`：`/tmp/**` 落到 tmpfs_srv、

@@ -47,7 +47,7 @@ use morion::syscall::*;
 ///
 /// 域号是 ABI (见内核对域布局的注释)，与 `kernel/src/main.rs` 建域顺序一致。盘上镜像名只
 /// 在内存镜像不可用时用作回退路径。
-const SUPERVISED: [(u64, &str); 16] = [
+const SUPERVISED: [(u64, &str); 17] = [
     (2, "pager"),
     (3, "echo"),
     (4, "kbd"),
@@ -64,6 +64,7 @@ const SUPERVISED: [(u64, &str); 16] = [
     (23, "httpd_srv"),
     (24, "e1000_srv"),
     (25, "wifi_srv"),
+    (28, "devmgr_srv"),
 ];
 
 /// 巡检周期 (ms)。
@@ -80,10 +81,10 @@ const R8169_DOMAIN: u64 = 26;
 ///
 /// 规则只有两种, 且**默认拒绝**写在 `holder_allowed` 的兜底分支里:
 /// - [`Rule::Routine`]: 常规流通能力 (`SendTo` / `MapInto`), 任意存活域可持有 ——
-///   包括运行时 `SYS_SPAWN_ELF` 建的 28… 域 (它们按设计就要访问文件服务);
+///   包括运行时 `SYS_SPAWN_ELF` 建的 29… 域 (它们按设计就要访问文件服务);
 /// - [`Rule::Only`]: 特权能力, **只有列出的静态域**可持有。
 ///
-/// **动态域 (≥ 28) 的判定规则**: 它们不会出现在任何 `Only` 白名单里 (白名单只列
+/// **动态域 (≥ 29) 的判定规则**: 它们不会出现在任何 `Only` 白名单里 (白名单只列
 /// 静态域号), 故一旦持有 `Spawn` / `MMIO` / `Fb` / `IoPort` / `Irq` / `Net` 中
 /// 任意一种, 审计即记 `VIOLATION`。这不是"忘了登记"——新加的运行时域**必须**
 /// 走 `Routine` 种类; 要授予特权能力, 得同时在这里显式登记它的域号 (并说明理由)。
@@ -94,13 +95,13 @@ enum Rule {
 
 /// 最小权限策略 (② 能力审计): **按种类**登记规则; 未登记的种类一律拒绝。
 ///
-/// 覆盖内核当前全部 10 种能力 (`CAP_KIND_SEND_TO/MAP_INTO/IRQ/MMIO/SPAWN/FB/IO_PORT/NET/IDENTITY/IDENTITY_BIND`)。
+/// 覆盖内核当前全部 11 种能力 (`CAP_KIND_SEND_TO/MAP_INTO/IRQ/MMIO/SPAWN/FB/IO_PORT/NET/IDENTITY/IDENTITY_BIND/DEVICE_ADMIN`)。
 /// 今后新增能力种类而这里没登记时, `holder_allowed` 的兜底分支会把它判成违规 ——
 /// 不会再像旧策略那样"白名单外的种类默认放行"。
 ///
 /// 判据来源: 内核 `main.rs` / `device.rs` 引导期 `cap::grant` 的实际签发
 /// (域号见 `main.rs` 的域布局注释)。
-const POLICY: [(u64, Rule); 10] = [
+const POLICY: [(u64, Rule); 11] = [
     // 常规流通能力: 任意域 (含动态 spawn) 可持有。
     (CAP_KIND_SEND_TO, Rule::Routine),
     (CAP_KIND_MAP_INTO, Rule::Routine),
@@ -127,6 +128,8 @@ const POLICY: [(u64, Rule); 10] = [
     // 身份**写**（绑定）: init(14) 是信任根; shell(8) 在 auth 落地前代理
     // 登录会话的主体绑定。只读服务拿不到这张凭证。
     (CAP_KIND_IDENTITY_BIND, Rule::Only(&[8, 14])),
+    // 设备管理: 只读枚举已授权设备, 仅 devmgr_srv(28)。
+    (CAP_KIND_DEVICE_ADMIN, Rule::Only(&[28])),
 ];
 
 /// 正向要求: 这些域**必须**持有这些能力 (缺了说明授权遗漏或审计读取失灵)。
@@ -134,7 +137,7 @@ const POLICY: [(u64, Rule); 10] = [
 /// 有它"审计通过"才不是空话 —— 若 `SYS_CAP_AUDIT` 读不到任何能力 (门禁拒了 / 编码坏了),
 /// 这些条目会立刻暴露成 `MISSING`。只选**无条件**签发的能力 (不依赖是否探测到某台
 /// PCI 设备), 故任意测试配置下都成立; 设备相关的 MMIO 不能放进这里 (无该网卡时合法缺失)。
-const REQUIRED: [(u64, u64); 16] = [
+const REQUIRED: [(u64, u64); 17] = [
     (4, CAP_KIND_IRQ),            // kbd: IRQ1 (无条件)
     (5, CAP_KIND_IO_PORT),        // block: IDE 端口区间 (无条件)
     (6, CAP_KIND_SEND_TO),        // fat32_srv → block_srv
@@ -151,6 +154,7 @@ const REQUIRED: [(u64, u64); 16] = [
     (15, CAP_KIND_FB),            // gfx_srv: 帧缓冲
     (21, CAP_KIND_SEND_TO),       // netstack_srv → net_srv
     (23, CAP_KIND_NET),           // httpd_srv: :80
+    (28, CAP_KIND_DEVICE_ADMIN),  // devmgr_srv: 枚举已授权设备 (无条件)
 ];
 
 /// 每个被监督域「上一轮已发现它没有存活任务」的标记（两连击去抖，见 [`run`]）。
@@ -170,7 +174,7 @@ const MAX_RAPID_FAILS: u32 = 4;
 const HEALTHY_POLLS: u32 = 50;
 
 /// 引导期域数 / 本域 / 客户端域 (与内核 `domain::BOOT_DOMAINS`、`main.rs` 域布局一致)。
-const BOOT_DOMAINS: u64 = 28;
+const BOOT_DOMAINS: u64 = 29;
 const INIT_DOMAIN: u64 = 14;
 const APP_DOMAIN: u64 = 7;
 const SHELL_DOMAIN: u64 = 8;
@@ -214,7 +218,7 @@ fn bind_principals() {
 ///    重启只要一两个 tick，窗口短到轮询方根本采样不到。
 pub fn run() {
     println(
-        "init: supervising pager/echo/kbd/fat32_srv/mount_srv/tmpfs_srv/mfs_srv/ext2_srv/exfat_srv/gfx_srv/net_srv",
+        "init: supervising pager/echo/kbd/fat32_srv/mount_srv/tmpfs_srv/mfs_srv/ext2_srv/exfat_srv/gfx_srv/net_srv/devmgr_srv",
     );
     // 身份模型：先把引导域的主体集绑好，再做能力审计（审计会核对 Identity 能力）。
     bind_principals();
@@ -424,6 +428,7 @@ fn cap_name(kind: u64) -> &'static str {
         CAP_KIND_NET => "Net",
         CAP_KIND_IDENTITY => "Identity",
         CAP_KIND_IDENTITY_BIND => "IdentityBind",
+        CAP_KIND_DEVICE_ADMIN => "DeviceAdmin",
         _ => "Unknown",
     }
 }

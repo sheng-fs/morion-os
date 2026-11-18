@@ -1423,7 +1423,7 @@ const FAT_EACCES: u64 = 2;
 /// FAT32 没有属主 / 权限位模型, 无法做 per-file 判定; 最小可行策略是**写类操作只允许
 /// 已绑定且非访客的主体**、读类放行。身份按 `msg.from` 经 `SYS_PRINCIPAL_OF` 查询
 /// (域号由内核填写, 不可伪造)。未绑定 / 查询失败只对**引导期静态域**回退放行；
-/// 运行期新建域 (>= 28) 一律拒绝写。
+/// 运行期新建域 (>= 29) 一律拒绝写。
 fn fat_caller_can_write(domain: u64) -> bool {
     if let Some(set) = sys_principal_of(domain) {
         if set.iter().any(|&p| p != 0) {
@@ -1433,7 +1433,7 @@ fn fat_caller_can_write(domain: u64) -> bool {
         }
     }
     // 全 0 / 查询失败 = 引导早期 (init 尚未绑定): 只放行静态引导域。
-    domain < 28
+    domain < 29
 }
 
 #[derive(Clone, Copy)]

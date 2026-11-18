@@ -23,6 +23,34 @@ use morion::vfs;
 ///   9 mount_srv / 10 tmpfs_srv
 pub const BLOCK_DOMAIN: u64 = 5;
 pub const APP_DOMAIN: u64 = 7;
+/// 设备管理器服务域（设备管理器 1B）。
+pub const DEVMGR_DOMAIN: u64 = 28;
+
+/// 设备管理器 IPC tag（4 字节 ASCII）。
+///   - `DLST` 列出全部已授权设备（写进请求方共享结果页，回复字节数）；
+///   - `DINF` 查询一台设备详情（payload = [`DevInfoReq`]）；
+///   - `DPIN` 存活探测（回复 1）。
+pub const DEV_LIST_TAG: u64 = 0x444C_5354; // "DLST"
+pub const DEV_INFO_TAG: u64 = 0x4449_4E46; // "DINF"
+pub const DEV_PING_TAG: u64 = 0x4450_494E; // "DPIN"
+
+/// `DLST` 请求载荷：调用方共享结果页的虚拟地址（服务端与调用方同址映射）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DevListReq {
+    pub buf: u64,
+}
+
+/// `DINF` 请求载荷：设备索引 + 调用方共享结果页虚拟地址。
+///
+/// `repr(C)` 下 `u32` 后自然补齐 4 字节，故显式写出 `_pad`，总长 16 字节。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DevInfoReq {
+    pub index: u32,
+    pub _pad: u32,
+    pub buf: u64,
+}
 
 /// 用户态固定数据区基址 (与内核约定): `USER_BASE + 8 MiB`。
 /// 布置在程序镜像 (自 `USER_BASE` 起, 随代码增长) 与用户栈 (`USER_BASE + 4 MiB`)

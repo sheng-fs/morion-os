@@ -68,6 +68,9 @@ const PROFILE_CUR: &str = "/mfs/nix/var/nix/profiles/current";
 const PROFILE_VIEW: &str = "/mfs/nix/var/nix/profiles/default";
 /// 安装时随包写入的 manifest 文件名。
 const MANIFEST_FILE: &str = "mpk.manifest";
+/// 激活目录: 当前代际里各包的 `bin/*` 以软链接形式出现在这里, 供 shell `run`
+/// 以裸名字查找 (与真机镜像的 `/apps` 并列)。
+const APPS_DIR: &str = "/mfs/apps";
 
 /// 打包时记录的一个文件。
 #[derive(Clone, Copy)]
@@ -170,6 +173,25 @@ struct StoreRef {
 
 fn as_str(b: &[u8]) -> &str {
     unsafe { core::str::from_utf8_unchecked(b) }
+}
+
+/// 去掉首尾 ASCII 空白（pkg 内部的 profile / 代际视图解析）。
+fn trim_bytes(mut b: &[u8]) -> &[u8] {
+    while let Some((&c, rest)) = b.split_first() {
+        if c.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&c, _)) = b.split_last() {
+        if c.is_ascii_whitespace() {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
 }
 
 fn entries_mut() -> &'static mut [Entry] {
@@ -1695,6 +1717,7 @@ fn remove_from_view(name: &str) -> Result<(u32, u32), &'static str> {
 fn cmd_remove(name: &str) {
     match remove_from_view(name) {
         Ok((_removed, n)) => {
+            activate(false);
             print("pkg remove: ");
             print(name);
             print(" -> generation ");
@@ -1748,6 +1771,7 @@ fn cmd_switch(arg: &str) {
         return;
     };
     if switch_to(n) {
+        activate(false);
         print("pkg switch: generation ");
         print_u64(n as u64);
         println("");
@@ -1766,6 +1790,7 @@ fn cmd_rollback() {
     }
     let target = cur - 1;
     if switch_to(target) {
+        activate(false);
         print("pkg rollback: generation ");
         print_u64(cur as u64);
         print(" -> ");
@@ -2014,6 +2039,12 @@ fn selftest_inner() -> Result<(), &'static str> {
         return Err("store paths missing after rollback");
     }
     println("PKG1 rollback: old generation and both store paths retained");
+
+    println("PKG1 stage 6b: activate current generation into /mfs/apps");
+    if !activate(false) || !exists("/mfs/apps/tool.mex") {
+        return Err("activate current generation");
+    }
+    println("PKG1 activate: /mfs/apps/tool.mex present");
 
     println("PKG1 stage 7: gc removes unreferenced store path");
     let orphan = "/mfs/nix/store/ffffffffffffffff-orphan-0.0";
@@ -2336,6 +2367,7 @@ fn cmd_install(cwd: &str, arg: &str) {
     let path_s = as_str(&path[..p.len()]);
     match install_archive(path_s) {
         Ok(r) => {
+            activate(false);
             let mut hx = [0u8; 16];
             hex16(r.meta.hash, &mut hx);
             print("pkg install: ");
@@ -2349,6 +2381,139 @@ fn cmd_install(cwd: &str, arg: &str) {
         Err(e) => {
             print("pkg install: failed: ");
             println(e);
+        }
+    }
+}
+
+/// 把当前代际激活到 `/mfs/apps`：清空旧链接，再为每个 store 的 `bin/*` 建软链接。
+///
+/// 这是"启动项集成"的最小语义：shell `run <名字>` 除了 `/apps` 还会查
+/// `/mfs/apps`，于是 `pkg switch/rollback` 之后无需重启即可运行新代际的程序。
+/// 失败只返回 false（例如还没有 profile），不 panic。
+pub fn activate(verbose: bool) -> bool {
+    let mut view = [0u8; GENBUF_MAX];
+    let n = match read_file(PROFILE_VIEW, &mut view) {
+        Some(n) => n,
+        None => {
+            if verbose {
+                println("pkg activate: no current generation");
+            }
+            return false;
+        }
+    };
+    if !exists(APPS_DIR) && vfs::mkdir(APPS_DIR) != 1 {
+        if verbose {
+            println("pkg activate: cannot create /mfs/apps");
+        }
+        return false;
+    }
+    // 清空上一代链接，避免 `pkg remove/rollback` 后残留指向已删除 store 的悬空项。
+    clear_apps_dir();
+
+    let mut links = 0usize;
+    for line in view[..n].split(|&b| b == b'\n') {
+        let store = trim_bytes(line);
+        if store.is_empty() {
+            continue;
+        }
+        let store_s = match core::str::from_utf8(store) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let mut bin = [0u8; PATH_MAX + 32];
+        let bl = match join2(store_s, b"bin", &mut bin) {
+            Some(v) => v,
+            None => continue,
+        };
+        let bin_s = as_str(&bin[..bl]);
+        if !is_dir(bin_s) {
+            continue;
+        }
+        let fd = vfs::open(bin_s);
+        if fd == u64::MAX {
+            continue;
+        }
+        let rn = vfs::readdir_into(fd, vfs::SHELL_RESULT_BUF);
+        vfs::close(fd);
+        if rn == u64::MAX {
+            continue;
+        }
+        let entry_size = core::mem::size_of::<vfs::DirEntry>();
+        let count = rn as usize / entry_size;
+        let page = vfs::SHELL_RESULT_BUF as *const vfs::DirEntry;
+        for i in 0..count {
+            let de = unsafe { core::ptr::read_unaligned(page.add(i)) };
+            if de.is_dir != 0 {
+                continue;
+            }
+            let mut name = [0u8; REL_MAX];
+            let Some(nl) = de_name(&de, &mut name) else {
+                continue;
+            };
+            if nl == 0 {
+                continue;
+            }
+            let mut target = [0u8; PATH_MAX + 32];
+            let tl = match join2(bin_s, &name[..nl], &mut target) {
+                Some(v) => v,
+                None => continue,
+            };
+            let mut link = [0u8; PATH_MAX + 32];
+            let ll = match join2(APPS_DIR, &name[..nl], &mut link) {
+                Some(v) => v,
+                None => continue,
+            };
+            let _ = vfs::unlink(as_str(&link[..ll]));
+            // shell 只把 SHELL_RESULT_BUF 共享给 MFS；必须用它，不能用默认 RESULT_BUF。
+            if vfs::symlink_into(
+                as_str(&target[..tl]),
+                as_str(&link[..ll]),
+                vfs::SHELL_RESULT_BUF,
+            ) == 1
+            {
+                links += 1;
+            }
+        }
+    }
+    if verbose {
+        print("pkg activate: ");
+        print_u64(links as u64);
+        print(" executable(s) in /mfs/apps (view bytes=");
+        print_u64(n as u64);
+        println(")");
+    }
+    true
+}
+
+/// 清空 `/mfs/apps` 里的条目（只删文件/软链接，不递归）。
+fn clear_apps_dir() {
+    let fd = vfs::open(APPS_DIR);
+    if fd == u64::MAX {
+        return;
+    }
+    let n = vfs::readdir_into(fd, vfs::SHELL_RESULT_BUF);
+    vfs::close(fd);
+    if n == u64::MAX {
+        return;
+    }
+    let entry_size = core::mem::size_of::<vfs::DirEntry>();
+    let count = n as usize / entry_size;
+    let page = vfs::SHELL_RESULT_BUF as *const vfs::DirEntry;
+    for i in 0..count {
+        let de = unsafe { core::ptr::read_unaligned(page.add(i)) };
+        if de.is_dir != 0 {
+            continue;
+        }
+        let mut name = [0u8; REL_MAX];
+        let Some(nl) = de_name(&de, &mut name) else {
+            continue;
+        };
+        if nl == 0 {
+            continue;
+        }
+        let mut path = [0u8; PATH_MAX + 32];
+        if let Some(pl) = join2(APPS_DIR, &name[..nl], &mut path) {
+            let _ = vfs::unlink(as_str(&path[..pl]));
         }
     }
 }
@@ -2398,6 +2563,9 @@ pub fn run(cwd: &str, arg: &str) {
         "generations" => cmd_generations(),
         "rollback" => cmd_rollback(),
         "switch" => cmd_switch(rest),
+        "activate" => {
+            activate(true);
+        }
         "gc" => cmd_gc(),
         "selftest" => selftest(),
         _ => {

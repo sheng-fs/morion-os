@@ -227,6 +227,11 @@ pub const SYS_PRINCIPAL_BIND: u64 = 71;
 /// 门禁 `Capability::Identity`。文件服务用它按 IPC 的 `msg.from` 取得发起者主体，
 /// 因而请求里自报的身份不可信。域不存在返回 0。
 pub const SYS_PRINCIPAL_OF: u64 = 72;
+/// 枚举一台**已授权设备**（设备管理器 1B）: `rdi = 索引`、`rsi = 用户缓冲`。
+///
+/// 成功把固定 40 字节的 [`crate::device::DeviceRec`] 写入缓冲并返回 `1`；
+/// 无权限 / 索引越界 / 缓冲非法返回 `0`。门禁 `Capability::DeviceAdmin`。
+pub const SYS_DEVICE_ENUM: u64 = 73;
 
 /// 帧缓冲几何 (`SYS_FB_INFO` 写回用户的布局, 与用户态 `morion::syscall::FbInfo` 严格对应)。
 #[repr(C)]
@@ -449,7 +454,7 @@ fn user_range_ok(ptr: u64, len: u64) -> bool {
 /// 可解引用。不校验就等于给任意域一个“读/写任意内核内存”的原语；地址未映射则
 /// 在 Ring0 缺页（`idt` 对非 USER_MODE 缺页直接停机）。逐页确认与
 /// [`user_elf_image`] 完全同构。
-fn user_buf_ok(ptr: u64, len: u64) -> bool {
+pub(crate) fn user_buf_ok(ptr: u64, len: u64) -> bool {
     if !user_range_ok(ptr, len) {
         return false;
     }
@@ -1184,6 +1189,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         }
         SYS_DEVICE_INFO => crate::device::syscall_info(a1, a2, a3),
         SYS_DEVICE_GRANT => crate::device::syscall_grant(a1, a2, a3),
+        SYS_DEVICE_ENUM => crate::device::syscall_enum(a1, a2, a3),
         SYS_ENCLAVE_MAP => crate::device::syscall_enclave_map(a1, a2, a3),
         SYS_ENCLAVE_DETACH => crate::device::syscall_enclave_detach(a1, a2, a3),
         // 身份模型 (Principal + Grant): 内核只保存/搬运域的主体集, 不解释其语义。

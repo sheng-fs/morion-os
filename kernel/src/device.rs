@@ -268,6 +268,25 @@ fn grant_at(
     // 5. 授予 MMIO 能力 (允许驱动域后续自行管理映射)。
     crate::cap::grant(req.domain, crate::cap::Capability::Mmio(bar_paddr));
 
+    // 6. 设备管理器 (1B): 把**已授权**设备的公开描述登记到固定表 —— 只读注册表,
+    //    不含 claim / 热插拔 / 持久化。VID:PID / class 从配置空间读 (失败按 0 记)。
+    let ids = pci::config_read_dword(req.bus, req.dev, req.func, 0x00);
+    let class = pci::config_read_dword(req.bus, req.dev, req.func, 0x08);
+    register_device(DeviceRec {
+        owner_domain: req.domain as u32,
+        bus: req.bus,
+        dev: req.dev,
+        func: req.func,
+        class_code: (class >> 24) as u8,
+        vendor: (ids & 0xFFFF) as u16,
+        device: (ids >> 16) as u16,
+        msix_vectors: msix.count.min(u8::MAX as u32) as u8,
+        _pad: [0; 3],
+        bar0: bar_paddr,
+        bar0_len: req.bar_pages * PAGE,
+        dma_bytes: dma_pages * PAGE,
+    });
+
     true
 }
 
@@ -668,6 +687,128 @@ fn map_zero_cfg(domain: u64, vaddr: u64) {
     paging::map_user_page(domain, vaddr, cfg_paddr, paging::UserPagePerm::ReadWrite);
 }
 
+// ---------------------------------------------------------------------------
+// 设备管理器 (1B): 只读设备描述表
+// ---------------------------------------------------------------------------
+
+/// `SYS_DEVICE_ENUM` 回写的一条固定记录长度 (字节)。
+pub const DEVICE_REC_BYTES: usize = 40;
+/// 设备描述表容量 (已授权设备总数上限; 远超当前引导期设备数)。
+pub const DEVICE_TABLE_MAX: usize = 32;
+
+/// 设备管理器看到的**已授权设备**描述（固定 40 字节，与用户态
+/// `morion::syscall::DeviceRec` 严格对应）。
+///
+/// 布局（小端）:
+/// ```text
+/// 0..4   owner_domain u32
+/// 4      bus u8
+/// 5      dev u8
+/// 6      func u8
+/// 7      class_code u8
+/// 8..10  vendor u16
+/// 10..12 device u16
+/// 12     msix_vectors u8
+/// 13..16 reserved [u8;3]
+/// 16..24 bar0 u64        (被授权的 BAR 物理基址)
+/// 24..32 bar0_len u64    (BAR 窗口字节数)
+/// 32..40 dma_bytes u64   (DMA 块字节数)
+/// ```
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DeviceRec {
+    pub owner_domain: u32,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub class_code: u8,
+    pub vendor: u16,
+    pub device: u16,
+    pub msix_vectors: u8,
+    pub _pad: [u8; 3],
+    pub bar0: u64,
+    pub bar0_len: u64,
+    pub dma_bytes: u64,
+}
+
+impl DeviceRec {
+    const EMPTY: DeviceRec = DeviceRec {
+        owner_domain: 0,
+        bus: 0,
+        dev: 0,
+        func: 0,
+        class_code: 0,
+        vendor: 0,
+        device: 0,
+        msix_vectors: 0,
+        _pad: [0; 3],
+        bar0: 0,
+        bar0_len: 0,
+        dma_bytes: 0,
+    };
+}
+
+struct DeviceTable {
+    count: usize,
+    recs: [DeviceRec; DEVICE_TABLE_MAX],
+}
+
+/// 引导期 `grant()` 时登记；只读、无动态分配。
+static DEVICE_TABLE: spin::Mutex<DeviceTable> = spin::Mutex::new(DeviceTable {
+    count: 0,
+    recs: [DeviceRec::EMPTY; DEVICE_TABLE_MAX],
+});
+
+/// 登记一台已授权设备（表满则忽略 —— 只影响设备管理器可见性，不影响驱动）。
+fn register_device(rec: DeviceRec) {
+    let mut table = DEVICE_TABLE.lock();
+    let n = table.count;
+    if n < DEVICE_TABLE_MAX {
+        table.recs[n] = rec;
+        table.count = n + 1;
+    }
+}
+
+/// 已登记设备数。
+pub fn device_count() -> u64 {
+    DEVICE_TABLE.lock().count as u64
+}
+
+/// 第 `index` 台已授权设备的描述；越界返回 `None`。
+pub fn device_record(index: u64) -> Option<DeviceRec> {
+    let table = DEVICE_TABLE.lock();
+    if index as usize >= table.count {
+        return None;
+    }
+    table.recs.get(index as usize).copied()
+}
+
+/// `SYS_DEVICE_ENUM` 的处理入口（设备管理器 1B）。
+///
+/// `a1` = 索引；`a2` = 用户缓冲（至少 [`DEVICE_REC_BYTES`] 字节）。成功把第 `a1`
+/// 台已授权设备的固定记录写入缓冲并返回 `1`；无权限 / 越界 / 缓冲非法返回 `0`。
+/// 门禁 [`crate::cap::Capability::DeviceAdmin`]（只授予 `devmgr_srv`）。
+pub fn syscall_enum(a1: u64, a2: u64, _a3: u64) -> u64 {
+    let me = crate::scheduler::current_domain();
+    if !crate::cap::has(me, crate::cap::Capability::DeviceAdmin) {
+        return 0;
+    }
+    let Some(rec) = device_record(a1) else {
+        return 0;
+    };
+    if !crate::syscall::user_buf_ok(a2, DEVICE_REC_BYTES as u64) {
+        return 0;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            &rec as *const DeviceRec as *const u8,
+            a2 as *mut u8,
+            DEVICE_REC_BYTES,
+        );
+    }
+    1
+}
+
 /// 域 → 已授权设备的登记表 (供 [`config_read`] 与运行期 `SYS_DEVICE_*` 使用)。
 static BINDINGS: spin::Mutex<Vec<DeviceBinding>> = spin::Mutex::new(Vec::new());
 
@@ -1030,6 +1171,13 @@ pub fn syscall_grant(a1: u64, _a2: u64, _a3: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 设备管理器的固定记录布局必须恰好 40 字节（用户态 ABI）。
+    #[test]
+    fn device_rec_layout_is_40_bytes() {
+        assert_eq!(core::mem::size_of::<DeviceRec>(), 40);
+        assert_eq!(core::mem::size_of::<DeviceRec>(), DEVICE_REC_BYTES);
+    }
 
     /// `pci_addr` 编码与 `split_pci_addr` 解码互逆; `bus/dev/func` 位宽越界一律拒绝。
     #[test]

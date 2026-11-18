@@ -370,6 +370,9 @@ pub extern "C" fn kernel_main() -> ! {
     let r8169_domain = domain::create();
     // 域 27 — hda_srv (通用 HDA 音频驱动): 走通用设备授权, 全轮询 (不申请中断向量)。
     let hda_domain = domain::create();
+    // 域 28 — devmgr_srv (设备管理器 1B): 只读设备注册表, 经 SYS_DEVICE_ENUM 枚举
+    // 内核已授权的设备并向用户态提供列表/详情 IPC; 不做 claim / 热插拔 / 持久化。
+    let devmgr_domain = domain::create();
 
     // 初始化 IPC 邮箱、能力表与分页器映射 (数量 = 引导域数量)。
     // 用 `BOOT_DOMAINS` 而不是字面量: 这些表按**域 id 下标**访问, 建域数与表长度必须一致,
@@ -379,8 +382,8 @@ pub extern "C" fn kernel_main() -> ! {
     cap::init(boot_domains);
     net::init();
     pager::init(boot_domains, pager_domain);
-    // 注意: 域 26 (r8169_srv) 与域 27 (hda_srv) 都在 `BOOT_DOMAINS`(28) 内, 三张按域 id
-    // 索引的表已由上面的 init 覆盖, 无需再单独补行。
+    // 注意: 域 26 (r8169_srv)、域 27 (hda_srv) 与域 28 (devmgr_srv) 都在
+    // `BOOT_DOMAINS`(29) 内, 三张按域 id 索引的表已由上面的 init 覆盖, 无需再单独补行。
 
     // 授权: sender 可向 receiver 发送 + 共享内存。
     cap::grant(sender_domain, cap::Capability::SendTo(receiver_domain));
@@ -913,6 +916,13 @@ pub extern "C" fn kernel_main() -> ! {
     cap::grant(app_domain, cap::Capability::MapInto(wifi_domain));
     cap::grant(netstack_domain, cap::Capability::SendTo(wifi_domain));
     cap::grant(netstack_domain, cap::Capability::MapInto(wifi_domain));
+
+    // 授权 (设备管理器 1B): devmgr_srv (域 28) 持 `DeviceAdmin` 枚举内核**已授权**
+    // 设备 (SYS_DEVICE_ENUM)。shell 经 IPC 查设备列表/详情，并把结果页共享给 devmgr。
+    // 注意这不是设备访问权 —— devmgr 不持有任何 Mmio/Irq，不能 claim 设备。
+    cap::grant(devmgr_domain, cap::Capability::DeviceAdmin);
+    cap::grant(shell_domain, cap::Capability::SendTo(devmgr_domain));
+    cap::grant(shell_domain, cap::Capability::MapInto(devmgr_domain));
 
     // 逐个加载服务 ELF 并起任务 (E3b: 镜像来自引导器交来的**模块表** —— 引导器已把它们
     // 读进 `LOADER_DATA` 页, 那些帧不在内核帧分配器的空闲池里, 故生命周期与内核一致)。

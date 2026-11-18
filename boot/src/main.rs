@@ -1023,7 +1023,7 @@ struct ServiceModule {
 
 /// 服务清单: `(固定域号, 文件名)`。域号是 ABI（libvfs / shell 写死了服务域号），
 /// 故这里与 `kernel/src/main.rs` 建域的顺序必须一致。
-const SERVICE_FILES: [(u64, &str); 28] = [
+const SERVICE_FILES: [(u64, &str); 29] = [
     (0, "sender"),
     (1, "receiver"),
     (2, "pager"),
@@ -1055,6 +1055,8 @@ const SERVICE_FILES: [(u64, &str); 28] = [
     (26, "r8169_srv"),
     // 域 27: 通用驱动服务 —— HDA 音频（PS/2 鼠标并入 kbd_srv：i8042 只能有一个协议所有者）。
     (27, "hda_srv"),
+    // 域 28: 设备管理器 1B —— 只读设备注册表 + 列表/详情 IPC。
+    (28, "devmgr_srv"),
 ];
 
 /// 服务 ELF 在 ESP 里的目录。

@@ -43,6 +43,8 @@ shell: type 'help' for commands
 | `dns` / `nslookup` | `dns <name>` | 解析 `<name>` 的 A 与 AAAA 记录各打印一行（走 slirp 内置 DNS `10.0.2.3`） |
 | `wifi` | `wifi [status\|scan\|connect <ssid> [psk]]` | 无线 station（`wifi_srv`，域 25）。本轮是**抽象层**：无 radio 时 `status` 报 `radio=0`、`scan` 返 0 条、`connect` 恒失败。真机接入前后命令接口不变 |
 | `lspci` | `lspci` | 列出启动期枚举到的 PCI 设备（Phase 0 / P0.3）：`bb:dd.f  vend=… dev=… class=…[:…:…] [bar0=0x…]`，经 `SYS_PCI_INFO(60)` 读内核只读快照。真机取证用：能看到"内核认得、但还没有驱动"的硬件 |
+| `dev.list` / `dev.info` | `dev.list` \| `dev.info <n>` | 经设备管理器（域 28）列出内核**已授权**的设备（owner/BDF/VID:PID/BAR/DMA/MSI-X）；`dev.info` 按索引查看一条 |
+| `pkg` | `pkg build\|install\|remove\|list\|info\|generations\|rollback\|switch\|activate\|gc\|selftest` | Nix 式包管理：`.mpk` 构建/安装、代际切换/回滚、引用 GC；`activate` 把当前代际的 `bin/*` 链接到 `/mfs/apps` |
 | `dmesg` | `dmesg [-d ms] [-a] [-g pat] [path]` | 打印 / 导出控制台日志（Phase 0 / P0.1）：默认逐行慢打（便于 `Ctrl+C` 中止），`-d ms` 调行间延迟、`-a` 全速、`-g pat` 只打含该子串的行并报匹配行数；带 `path` 则把日志写入文件（如 `dmesg /boot.log`）。日志在内核 64 KiB 环形缓冲里，满了挤掉最老 —— 真机（无串口）靠它把日志带出机器 |
 | `cd` | `cd [path]` | 切换工作目录，默认 `/` |
 | `mkdir` | `mkdir <path>` | 创建目录 |
@@ -98,6 +100,9 @@ commands:
   dns <name>     resolve A and AAAA records (alias: nslookup)
   wifi [status|scan|connect <ssid> [psk]]  wireless station (abstraction layer)
   lspci          list PCI devices seen by the kernel (vendor:device:class)
+  dev.list       list devices authorized by the kernel (device manager)
+  dev.info <n>   show one authorized device by index
+  pkg <sub>      package manager (build/install/list/rollback/switch/activate/gc)
   dmesg [-d ms] [-a] [-g pat] [path]  console log; slow per-line by default (-d ms = delay, -a = full speed, -g pat = only lines containing pat), path = write to file
   cd [path]      change directory (default: /)
   mkdir <path>   create directory
@@ -273,6 +278,39 @@ lspci: 9 device(s)
 - 字段：`bb:dd.f` = 总线 / 设备 / 功能；`vend`/`dev` = 厂商 / 设备 id（4 位十六进制）；`class` = 类 / 子类 / 编程接口；`bar0` = BAR0 物理基址（`0` / 省略 = 无或 I/O 空间）。
 - 真机取证意义：能看到"**内核认得、但还没有驱动**"的硬件（如无线 `8086:2725`、有线 `10ec:8168`），这正是"看得见 vs 能驱动"的分界证据。
 - 无设备：`lspci: no PCI devices recorded`。
+
+### `dev.list` / `dev.info <n>`
+
+列出**内核已授权**的设备（设备管理器 `devmgr_srv`，域 28）。与 `lspci` 的区别：
+`lspci` 是内核枚举到的全部 PCI 设备；`dev.list` 只显示**已经通过 `device::grant()`
+分配了资源（BAR/DMA/MSI-X）**的设备，因此能看到 owner 域与资源规模：
+
+```text
+0 owner=domain:5  pci=00:02.0 id=1b36:0010 bar=0xc000004000 dma=28672 msix=3
+1 owner=domain:16 pci=00:03.0 id=1af4:1000 bar=0xc000000000 dma=32768 msix=2
+```
+
+- `dev.info <n>`：按 `dev.list` 的索引查看单条记录。
+- 服务不可达：`dev.list: device manager unavailable`。
+
+### `pkg`
+
+Nix 式包管理（`pkg.rs`）：store 在 `/mfs/nix/store`，代际视图在
+`/mfs/nix/var/nix/profiles/default`。
+
+| 子命令 | 作用 |
+| --- | --- |
+| `pkg build <dir> <out.mpk>` | 把目录打包成 `.mpk`（内容哈希 + manifest） |
+| `pkg install <.mpk>` | 校验、展开到 store，并创建新代际 |
+| `pkg remove <name>` | 从当前代际移除（store 路径保留给 GC 判断） |
+| `pkg list` / `pkg info <name>` | 当前代际的包列表 / 单包详情 |
+| `pkg generations` / `pkg switch <N>` / `pkg rollback` | 代际列表 / 切换 / 回滚 |
+| `pkg activate` | 把当前代际各包的 `bin/*` 链接到 `/mfs/apps` |
+| `pkg gc` | 删除所有代际都不再引用的 store 路径 |
+| `pkg selftest` | 端到端自测（构建/安装/回滚/GC/依赖图） |
+
+`install/remove/switch/rollback` 成功后会自动 `activate`；shell 启动时也会静默激活
+当前代际。`run <名字>` 的查找顺序是当前目录 → `/apps` → `/mfs/apps`。
 
 ### `dmesg [-d ms] [-a] [-g pat] [path]`
 
