@@ -303,7 +303,14 @@ echo "== 可执行文件加载 + 退出即回收 (E1/E2b: FS-27 / FS-28) =="
 # 子程序 (user/hello) 自己打印 `exec:` 行 —— 两行都在才说明"加载 + 真的跑起来"。
 # FS-28 进一步验证子程序退出后内核**自动回收**该域 (域号复用、空闲帧回到稳态)。
 grep -nE 'FS27|FS28|FS29|GS1|GT1|exec: |init: restarted|gfx: |screen console' "$log" 2>/dev/null || echo "(无)"
+# 身份模型对抗性安全探针 (SEC1..10): hello 以未绑定主体 (guest) 尝试身份伪造 / 越权
+# 卷管理 / 路径绕过 / fd 伪造。失败时 app 会打 `SEC adversarial suite FAILED` 并附位图,
+# 这里额外要求成功 marker 存在, 防止用例根本没跑却被当成通过。
+sec_bad=0
+echo "== 身份模型对抗性安全探针 (SEC1..10) =="
+grep -nE 'perm: FS34|sec: SEC1|SEC1\.\.10|SEC adversarial' "$log" 2>/dev/null || echo "(无)"
+grep -qE 'app: SEC1\.\.10 adversarial suite OK' "$log" 2>/dev/null || sec_bad=1
 echo "== 失败明细 =="
 grep -nE 'FAILED|PANIC' "$log" 2>/dev/null | grep -v "$harmless" || echo "(无)"
 
-[ "${done_n:-0}" -ge 1 ] && [ "${fail_n:-0}" -eq 0 ] && [ "${host_bad:-0}" -eq 0 ] && [ "${vblk_bad:-0}" -eq 0 ] && [ "${ahci_bad:-0}" -eq 0 ] && [ "${usb_bad:-0}" -eq 0 ] && [ "${iso_bad:-0}" -eq 0 ] && [ "${cap_bad:-0}" -eq 0 ] && [ "${net_bad:-0}" -eq 0 ]
+[ "${done_n:-0}" -ge 1 ] && [ "${fail_n:-0}" -eq 0 ] && [ "${host_bad:-0}" -eq 0 ] && [ "${vblk_bad:-0}" -eq 0 ] && [ "${ahci_bad:-0}" -eq 0 ] && [ "${usb_bad:-0}" -eq 0 ] && [ "${iso_bad:-0}" -eq 0 ] && [ "${cap_bad:-0}" -eq 0 ] && [ "${net_bad:-0}" -eq 0 ] && [ "${sec_bad:-0}" -eq 0 ]

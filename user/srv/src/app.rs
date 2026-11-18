@@ -150,6 +150,17 @@ pub fn run() {
         println("app: SAFE mode (real-hardware) - self-test skipped, no disk writes");
         return;
     }
+    // 身份模型: init (域 14) 在引导早期给各域绑定主体, 而下面的权限自测/卷级管理用例
+    // 都按主体判定。先等绑定生效 (最多约 2 s), 避免 app 抢在 init 前面以 guest 身份跑
+    // 第一批 MFS 用例 —— 那会把「guest 没有写权限」误报成文件系统故障。
+    let mut wait = 0u32;
+    while wait < 200 {
+        if matches!(sys_principal_info(), Some(set) if set[0] != 0) {
+            break;
+        }
+        sys_sleep(10);
+        wait += 1;
+    }
     // 分配结果页并共享给各文件服务 (同地址映射), 供其写入文件/目录内容。
     if sys_alloc_page(vfs::RESULT_BUF) != 1 {
         println("app: alloc result buf FAILED");
@@ -3538,6 +3549,13 @@ fn fs34_perm_suite() -> Option<()> {
     const GATE: &str = "/mfs/pub/perm.go";
     const RESULT: &str = "/mfs/pub/perm.result";
     const HELLO: &str = "/hello.mex";
+    // 对抗性安全探针夹具 (见 hello 的 `sec_probe`)。
+    const NOEXEC: &str = "/mfs/pub/noexec";
+    const SECRET: &str = "/mfs/pub/noexec/secret.txt";
+    const SLINK: &str = "/mfs/pub/slink";
+    const ROOTOWN: &str = "/mfs/rootown.txt";
+    const SEC_RESULT: &str = "/mfs/pub/sec.result";
+    const SEC_BITS: usize = 10;
 
     // 1) app (user:1000) 造夹具: 只通过显式 grant 对 `guest` 开放。
     //    运行期新域没有绑定主体, mfs_srv 回退为 `guest` —— 正好用来验证主体授权。
@@ -3610,6 +3628,57 @@ fn fs34_perm_suite() -> Option<()> {
         return None;
     }
 
+    // 1b) 安全探针夹具: 这些路径用来验证"低权域没有被偷偷放大的权限"。
+    //     上一轮可能提前退出留下残骸, 先尽力清理 (app 是属主, 有 DELETE)。
+    vfs::unlink(SECRET);
+    vfs::rmdir(NOEXEC);
+    vfs::unlink(SLINK);
+    vfs::unlink(ROOTOWN);
+    vfs::unlink(SEC_RESULT);
+    if vfs::mkdir(NOEXEC) != 1 {
+        println("app: SEC mkdir noexec FAILED");
+        return None;
+    }
+    let fd = vfs::creat(SECRET);
+    if fd == u64::MAX || vfs::write(fd, 0, b"secret") != 6 {
+        println("app: SEC creat secret FAILED");
+        return None;
+    }
+    vfs::close(fd);
+    // 子文件给 READ, 但父目录 `noexec` 不给任何权利 —— 路径可达性优先。
+    if vfs::grant(SECRET, identity::GUEST, identity::RIGHT_READ) != 1 {
+        println("app: SEC grant secret FAILED");
+        return None;
+    }
+    // 软链接指向同一个无 TRAVERSE 目录: 跟随链接也不能绕过。
+    if vfs::symlink(NOEXEC, SLINK) != 1 {
+        println("app: SEC symlink FAILED");
+        return None;
+    }
+    // 根目录下的"他人文件": 只有文件属主可删, 父目录权限不应被放大成 ADMIN。
+    let fd = vfs::creat(ROOTOWN);
+    if fd == u64::MAX || vfs::write(fd, 0, b"root-owned") != 10 {
+        println("app: SEC creat rootown FAILED");
+        return None;
+    }
+    vfs::close(fd);
+    // 结果位图: guest 有 READ|WRITE (hello 写回自己的探测结论)。
+    let fd = vfs::creat(SEC_RESULT);
+    if fd == u64::MAX || vfs::write(fd, 0, b"0000000000") != SEC_BITS as u64 {
+        println("app: SEC creat/write sec.result FAILED");
+        return None;
+    }
+    vfs::close(fd);
+    if vfs::grant(
+        SEC_RESULT,
+        identity::GUEST,
+        identity::RIGHT_READ | identity::RIGHT_WRITE,
+    ) != 1
+    {
+        println("app: SEC grant sec.result FAILED");
+        return None;
+    }
+
     // 2) 以**新域**跑 hello (未绑定主体 => guest)。
     let base = sys_domain_count();
     let child = match morion::exec::spawn_file(HELLO) {
@@ -3648,6 +3717,27 @@ fn fs34_perm_suite() -> Option<()> {
         return None;
     }
     println("app: FS34-37 permission suite OK (guest principal, grant/revoke end-to-end)");
+
+    // 4) 对抗性安全探针结果 (hello 以 guest 身份尝试身份伪造 / 越权管理 / 路径与句柄绕过)。
+    let fd = vfs::open(SEC_RESULT);
+    if fd == u64::MAX {
+        println("app: SEC open sec.result FAILED");
+        return None;
+    }
+    let n = vfs::read(fd, 0, SEC_BITS as u32);
+    vfs::close(fd);
+    if n != SEC_BITS as u64 {
+        println("app: SEC read sec.result FAILED");
+        return None;
+    }
+    let got = unsafe { core::slice::from_raw_parts(vfs::RESULT_BUF as *const u8, SEC_BITS) };
+    if got != b"1111111111" {
+        print("app: SEC adversarial suite FAILED (SEC1..10=");
+        print(unsafe { core::str::from_utf8_unchecked(got) });
+        println(")");
+        return None;
+    }
+    println("app: SEC1..10 adversarial suite OK (identity forge / volume admin / traverse / fd)");
     // 关掉开关: 之后的 hello 实例 (如 shell `run`) 不再重复共享自测缓冲页。
     vfs::unlink(GATE);
     Some(())

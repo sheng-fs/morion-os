@@ -2718,9 +2718,12 @@ fn mfs_format() -> bool {
     if !mfs_grant_add(MFS_ROOT_INO, identity::ROLE_ALL, MFS_R_ALL) {
         return false;
     }
-    // 匿名会话 (未绑定主体的运行期域) 回退为 `guest`; 根目录同样对它开放穿越,
-    // 具体可见范围由各子目录的 grant 决定。
-    if !mfs_grant_add(MFS_ROOT_INO, identity::GUEST, MFS_R_ALL) {
+    // 匿名会话 (未绑定主体的运行期域) 回退为 `guest`: 只开放「穿越 + 读目录」,
+    // **不给** WRITE/CREATE/DELETE/ADMIN。根目录的写权限一旦给 guest, 它就等于
+    // 卷管理员 (`ADMIN` 覆盖读写删授权, 还能删任意根级条目、调用卷级管理操作);
+    // 具体可见/可写范围一律由各子目录的显式 grant 决定 (与 `mfs.migrate` 后的
+    // 根授权保持一致)。
+    if !mfs_grant_add(MFS_ROOT_INO, identity::GUEST, MFS_R_TRAVERSE | MFS_R_READ) {
         return false;
     }
     if !mfs_grants_store() {
@@ -5058,6 +5061,44 @@ fn mfs_principals_of(domain: u64) -> [u64; 4] {
     [identity::GUEST, 0, 0, 0]
 }
 
+/// 卷级管理操作 (快照 / 回滚 / GC / fsck / sync / mkfs / setprimary / 用量与迁移)。
+///
+/// 这些操作**不按路径**授权: 它们改的是整卷的元数据 (或直接擦除整卷), 任何按节点
+/// 权利做的检查都不足以表达"谁能管理这块卷"。统一按「根目录 ADMIN」判定 (见
+/// [`mfs_root_admin`]), 与文件系统的属主模型保持一致。
+fn mfs_admin_tag(tag: u64) -> bool {
+    matches!(
+        tag,
+        vfs::MFS_SNAP_TAG
+            | vfs::MFS_SNAPLIST_TAG
+            | vfs::MFS_SNAPRESTORE_TAG
+            | vfs::MFS_MIGRATE_TAG
+            | vfs::MFS_GC_TAG
+            | vfs::MFS_STAT_TAG
+            | vfs::MFS_FSCK_TAG
+            | vfs::MFS_SYNC_TAG
+            | vfs::VFS_MKFS_TAG
+            | vfs::MFS_SETPRIMARY_TAG
+    )
+}
+
+/// 主体集合里是否存在「已绑定且非访客」的主体。
+///
+/// 只用于**卷可用之前**的粗筛 (迁移降级循环): 未绑定的运行期域回退为 guest, 一定
+/// 没有管理权威。正常挂载后用 [`mfs_root_admin`] 做更精确的判定。
+fn mfs_bound_non_guest(ps: &[u64; 4]) -> bool {
+    ps.iter()
+        .any(|&p| p != 0 && (p >> 56) != identity::CLASS_GUEST)
+}
+
+/// 主体集合是否对**根目录**有 `ADMIN` —— 卷级管理操作的统一门禁。
+///
+/// 根目录的 ADMIN 本来就等于"能改写整棵树的属主/授权", 把它作为卷管理凭证不会
+/// 引入新的权威概念; 而匿名 guest 在新卷上只有 `TRAVERSE|READ`, 无法通过。
+fn mfs_root_admin(ps: &[u64; 4]) -> bool {
+    mfs_check_dir_ino(MFS_ROOT_INO, ps, MFS_R_ADMIN)
+}
+
 /// 主体集合在节点 (块已在缓冲中) 上的**有效权利**。
 ///
 /// 顺序即性能路径: 属主快路径只做一次 `u64` 比较; 否则查 GRANT_TABLE 取并集。
@@ -5315,7 +5356,10 @@ fn mfs_serve_migrate_only(main_vol: u64) -> bool {
     };
     loop {
         sys_recv_msg(&mut msg as *mut Message as *mut u8);
-        if vfs::tag_body(msg.tag) == vfs::MFS_MIGRATE_TAG {
+        // 迁移会**改写整卷**的元数据。此模式下卷还没挂载、没有根目录可做 ADMIN 判定,
+        // 故用粗筛: 只接受已绑定且非访客的主体 (引导期未绑定域回退 guest, 一律拒绝)。
+        let ps = mfs_principals_of(msg.from);
+        if vfs::tag_body(msg.tag) == vfs::MFS_MIGRATE_TAG && mfs_bound_non_guest(&ps) {
             let mut vol_num = read_u64(msg.payload.as_ptr());
             if vol_num == 0 {
                 vol_num = main_vol;
@@ -5487,6 +5531,14 @@ pub fn run() {
         // **不携带**身份, 消息里的数字可伪造, 域号不可。
         let ps = mfs_principals_of(msg.from);
         let tag = vfs::tag_body(msg.tag);
+        // 卷级管理操作先做一次**廉价粗筛**: 未绑定域 (回退 guest) 连卷都不该切换/触碰,
+        // 故在 `mfs_switch_vol` 之前就拒绝 —— 否则低权域仍可借管理 tag 的卷编码把服务
+        // 的内存态切到别的卷 (拒绝本身也要付切换代价)。
+        let admin_op = mfs_admin_tag(tag);
+        if admin_op && !mfs_bound_non_guest(&ps) {
+            sys_reply(u64::MAX);
+            continue;
+        }
         // 卷编码 (tag 高位, M1b) 决定路径类请求落在哪个卷; fd 类请求的卷由 fd 自己
         // 绑定 (fd 是这些请求 payload 的首字段), 先探一次 fd, 使两类请求都对。
         // 关 fd 不动卷 (只改内存里的 fd 表), 故不参与。
@@ -5503,6 +5555,12 @@ pub fn run() {
         // 换卷: 内存态只有一份, 必须先把新卷的超级块载回来 (位图 / inode 表 / 快照)。
         // 载不回来就放弃本次请求 —— 继续用旧卷的位图去写新卷会毁数据。
         if vol != unsafe { MFS_CUR_VOL } && !mfs_switch_vol(vol) {
+            sys_reply(u64::MAX);
+            continue;
+        }
+        // 卷级管理操作: 必须对**当前卷根目录**有 ADMIN (新卷上的 guest 只有
+        // `TRAVERSE|READ`, 因此匿名域/动态程序一律被拒)。
+        if admin_op && !mfs_root_admin(&ps) {
             sys_reply(u64::MAX);
             continue;
         }

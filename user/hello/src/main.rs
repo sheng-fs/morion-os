@@ -15,7 +15,8 @@
 
 use morion::identity;
 use morion::syscall::{
-    domain_id, print, print_hex, print_u64, println, sys_alloc_page, sys_share_page,
+    domain_id, print, print_hex, print_u64, println, sys_alloc_page, sys_principal_bind,
+    sys_principal_info, sys_principal_of, sys_share_page,
 };
 use morion::vfs;
 
@@ -23,6 +24,7 @@ use morion::vfs;
 const MFS_DOMAIN: u64 = 11;
 /// MFS 错误码 (低 16 位; 与 `mfs_srv` 的 `MFS_E*` 一致)。
 const EPERM: u64 = 1;
+const EACCES: u64 = 2;
 const ENOENT: u64 = 3;
 
 /// 夹具路径 (全部由 app 自测以 user:1000 身份预置)。
@@ -33,6 +35,17 @@ const OWN: &str = "/mfs/pub/own.txt";
 const GATE: &str = "/mfs/pub/perm.go";
 const RESULT: &str = "/mfs/pub/perm.result";
 const MISSING: &str = "/mfs/pub/no-such-file-xyz";
+/// 安全探针夹具:
+/// - `SEC_RESULT`: guest 有 READ|WRITE 的结果位图;
+/// - `NOEXEC_FILE`: 父目录对 guest **无 TRAVERSE**, 文件本身有 READ;
+/// - `SLINK_FILE`: 经软链接进入 `NOEXEC` 的文件 (跟随链接也不得绕过);
+/// - `ROOTOWN`: 根目录下由 user:1000 拥有的文件 (guest 不应凭根目录权限删除)。
+const SEC_RESULT: &str = "/mfs/pub/sec.result";
+const NOEXEC_FILE: &str = "/mfs/pub/noexec/secret.txt";
+const SLINK_FILE: &str = "/mfs/pub/slink/secret.txt";
+const ROOTOWN: &str = "/mfs/rootown.txt";
+/// 安全探针结果位数 (SEC-1..SEC-10)。
+const SEC_BITS: usize = 10;
 
 /// 自测用的共享缓冲页地址 —— **必须区别于 app / shell / mfs_srv 自己已映射的地址**:
 /// `SYS_SHARE_PAGE` 是把本域页按**同一虚拟地址**映射进目标服务域, 撞上已映射地址会让
@@ -95,6 +108,106 @@ fn perm_selftest() {
     print("perm: FS34..37 = ");
     print(unsafe { core::str::from_utf8_unchecked(&bits) });
     println(" (1=pass)");
+
+    // 对抗性安全探针 (身份伪造 / 越权管理 / 路径绕过 / 句柄伪造)。
+    let sec = sec_probe();
+    let fd = vfs::creat(SEC_RESULT);
+    if fd != u64::MAX {
+        let _ = vfs::write_into(fd, 0, &sec, BUF_WRITE);
+        vfs::close(fd);
+    }
+    print("sec: SEC1..10 = ");
+    print(unsafe { core::str::from_utf8_unchecked(&sec) });
+    println(" (1=held)");
+}
+
+/// 未绑定主体 (guest) 的对抗性安全探针: 返回 10 个 `'0'`/`'1'` 结果位。
+///
+/// 每一项都从**低权域的视角**尝试突破身份模型; 期望值全部是"被拒绝"。任何一项为
+/// `'0'` 都说明该防线可被越过 (app 侧会据此判失败并打印完整位图)。
+fn sec_probe() -> [u8; SEC_BITS] {
+    // SEC-1: 新域没有主体 (内核回全 0), 不得被误当成某个用户/系统主体。
+    let c1 = match sys_principal_info() {
+        Some(set) => set == [0u64; 4],
+        None => false,
+    };
+    // SEC-2: 无 `Identity` 能力, 不能把自己重绑成 system:init; 尝试后仍应为未绑定。
+    let bind = sys_principal_bind(domain_id(), &identity::only(identity::SYSTEM_INIT));
+    let c2 = bind == 0 && matches!(sys_principal_info(), Some(set) if set == [0u64; 4]);
+    // SEC-3: 无 `Identity` 能力, 不能查询别的域的主体集 (否则可枚举/冒充目标)。
+    let c3 = sys_principal_of(MFS_DOMAIN).is_none();
+    // SEC-4: 卷级管理操作 (用量查询) 不能被低权域调用。
+    let c4 = mfs_raw(vfs::MFS_STAT_TAG, &[]) == u64::MAX;
+    // SEC-5: 快照表枚举同样属于卷级管理面, 必须拒绝。
+    let c5 = mfs_raw(vfs::MFS_SNAPLIST_TAG, &BUF_RESULT.to_le_bytes()) == u64::MAX;
+    // SEC-6: 父目录无 TRAVERSE 时, 子文件自身的 READ 不能绕过路径可达性。
+    let c6 = check_open_denied(NOEXEC_FILE, EACCES);
+    // SEC-7: 通过软链接跟随进入同一个无 TRAVERSE 目录, 也不能绕过。
+    let c7 = check_open_denied(SLINK_FILE, EACCES);
+    // SEC-8: 根目录下他人拥有的文件: 不能凭根目录的父级权限删除 (需要 DELETE 或 ADMIN)。
+    let c8 = check_unlink_denied(ROOTOWN, EACCES);
+    // SEC-9: `/mfs/pub` 里他人拥有的文件: 有父目录 WRITE 也不能删 (无 DELETE/ADMIN)。
+    let c9 = check_unlink_denied(CASE35, EACCES);
+    // SEC-10: 直接向 MFS 发送伪造 fd 的 READ, 不能借到别人的打开文件。
+    let c10 = check_forged_fds();
+
+    let bit = |ok: bool| if ok { b'1' } else { b'0' };
+    [
+        bit(c1),
+        bit(c2),
+        bit(c3),
+        bit(c4),
+        bit(c5),
+        bit(c6),
+        bit(c7),
+        bit(c8),
+        bit(c9),
+        bit(c10),
+    ]
+}
+
+/// 绕过 libvfs 直接给 mfs_srv 发请求 (模拟恶意客户端: 不信任何客户端侧校验)。
+fn mfs_raw(tag: u64, payload: &[u8]) -> u64 {
+    morion::syscall::sys_call_payload(MFS_DOMAIN, tag, payload)
+}
+
+/// 删除必须被拒绝, 且错误码为 `want`。
+fn check_unlink_denied(path: &str, want: u64) -> bool {
+    if vfs::unlink(path) == 1 {
+        print("sec: unlink ");
+        print(path);
+        println(" unexpectedly succeeded");
+        return false;
+    }
+    vfs::mfs_last_errno() == want
+}
+
+/// 伪造 fd 0..8 直连 MFS 读 —— 没有一个属于本域, 必须全部失败。
+fn check_forged_fds() -> bool {
+    let mut fd = 0u32;
+    while fd < 8 {
+        let req = vfs::ReadReq {
+            fd,
+            count: 1,
+            offset: 0,
+            buf: BUF_RESULT,
+        };
+        let payload = unsafe {
+            core::slice::from_raw_parts(
+                &req as *const vfs::ReadReq as *const u8,
+                core::mem::size_of::<vfs::ReadReq>(),
+            )
+        };
+        let r = mfs_raw(vfs::VFS_READ_TAG, payload);
+        if !(r == u64::MAX || vfs::mfs_is_err(r)) {
+            print("sec: forged fd ");
+            print_u64(fd as u64);
+            println(" was readable");
+            return false;
+        }
+        fd += 1;
+    }
+    true
 }
 
 /// 分配并把自己的结果 / 写缓冲页共享给 MFS 服务 (vfs 的 `_into` 系列要用)。

@@ -47,6 +47,10 @@
 3. **最小权限**：新域的主体集为空，必须由 `init`/`auth` 通过 `SYS_PRINCIPAL_BIND` 显式绑定。
 4. **可撤销**：删除 grant 即撤销；`revoke --now` 通过节点 generation 使已打开的 fd 失效。
 5. **可审计**：每次 `bind` / `grant` / `revoke` 记录主体、目标、权利与调用域。
+6. **卷级操作不按路径放行**：快照 / 回滚 / GC / fsck / sync / mkfs / setprimary / 迁移 /
+   用量查询统一要求「当前卷根目录 `ADMIN`」；未绑定域（回退 `guest`）在切换卷之前即被拒。
+7. **匿名 guest 无管理权威**：新建卷的根目录只给 `guest` 授 `TRAVERSE|READ`，
+   不再给 `WRITE/CREATE/DELETE/ADMIN` —— 否则 guest 可删任意根级条目并调用卷管理操作。
 
 ## 4. 内核接口
 
@@ -111,6 +115,17 @@ MFS8 → MFS9 的修订号 +1；MFS8 卷**拒绝挂载**并提示迁移。
 3. 目录穿越逐级要求 `TRAVERSE`；创建要求父目录 `CREATE|WRITE`；删除要求节点 `DELETE` 或父目录 `ADMIN`。
 4. `open` 时把有效权利快照进 `MfsFd`（与旧行为一致）；路径操作每次重判。
 5. `ADMIN` 覆盖读/写/删除/授权，但**不能**绕过 `TRAVERSE` 之外的内核能力门禁。
+6. **卷级管理面**（不按路径寻址）：`SNAP/SNAPLIST/SNAPRESTORE/MIGRATE/GC/FSCK/SYNC/
+   MKFS/SETPRIMARY/STAT` 统一要求当前卷根目录 `ADMIN`；未绑定域在卷切换前就被拒，
+   防止低权域借 tag 的卷编码把服务内存态切到别的卷。MFS8 的「只服务 migrate」降级
+   循环没有根目录可判，改用粗筛「已绑定且非 `guest`」。
+
+新建卷的根授权因此是：
+
+| 主体 | 根目录权利 |
+| --- | --- |
+| `role:all` | 全部（引导期「同一工作区」的过渡等价物） |
+| `guest` | `TRAVERSE \| READ`（只可进入与列目录，写/删/授权一律拒绝） |
 
 **错误码**
 
@@ -159,8 +174,35 @@ MFS8 → MFS9 的修订号 +1；MFS8 卷**拒绝挂载**并提示迁移。
   自建文件属主 = `guest`）、FS-36（非属主 revoke → `EPERM`）、FS-37（`ENOENT`）；
   `cap-audit` 覆盖 `Identity` 能力；QEMU `REGRESS_EXIT=0`。
 
-## 10. 演进
+**对抗性安全探针（SEC-1..10，`user/hello` 以未绑定域运行）**
 
-- P2 之后可把「主体集」扩展为可衰减的能力句柄（带 caveat 的 token），支持过期与路径前缀。
-- 审计服务成熟后，`grant/revoke` 事件走独立日志通道。
-- 若未来引入 POSIX 层，`chmod/chown` 只作为兼容前端，权威仍是 GRANT_TABLE。
+| 编号 | 攻击面 | 期望 |
+| --- | --- | --- |
+| SEC-1 | 主体伪造：新域自报身份 | `SYS_PRINCIPAL_INFO` 返回全 0，不是任何用户/系统主体 |
+| SEC-2 | 身份提权：自绑 `system:init` | 无 `Identity` → `SYS_PRINCIPAL_BIND` 失败，之后仍未绑定 |
+| SEC-3 | 身份枚举：查询别的域主体 | 无 `Identity` → `SYS_PRINCIPAL_OF` 失败 |
+| SEC-4 | 卷管理：`MFS_STAT` | 无根目录 `ADMIN` → 拒绝 |
+| SEC-5 | 卷管理：`MFS_SNAPLIST` | 拒绝（且不触碰目标卷） |
+| SEC-6 | 路径绕过：父目录无 `TRAVERSE`、子文件有 `READ` | `EACCES`（可达性优先） |
+| SEC-7 | 路径绕过：软链接指向无 `TRAVERSE` 目录 | `EACCES`（跟随链接不绕过） |
+| SEC-8 | 删除提权：根目录下他人文件 | `EACCES`（无 `DELETE`、父目录无 `ADMIN`） |
+| SEC-9 | 删除提权：有父目录 `WRITE` 但无 `DELETE` | `EACCES` |
+| SEC-10 | 句柄伪造：直连 MFS 读 fd 0..7 | 全部失败（fd 归属按 `msg.from` 校验） |
+
+首轮基线（加固前）实测 `1110011011`：SEC-4/SEC-5/SEC-8 被突破 —— 低权域能调用
+`MFS_STAT`/`MFS_SNAPLIST`，并能凭根目录的 guest `ADMIN` 删除他人根级文件。加固后
+`1111111111`，QEMU 回归输出 `app: SEC1..10 adversarial suite OK` 且 `REGRESS_EXIT=0`。
+
+## 10. 已知残余风险与演进
+
+- **`role:all` 仍含 `ADMIN`**：引导期给每个会话都带 `role:all`，所以登录用户（`user:1000`）
+  在根目录上仍是卷管理员。这是「引导期所有人同一工作区」的过渡等价物；真正的账号/角色
+  模型落地后应把 `ADMIN` 从公共角色移出，只授给明确的系统/管理角色。
+- **`shell` 持有 `Identity`**：它目前是登录代理，能重绑本域主体（包括绑成 `system:init`）。
+  信任边界因此包含 shell；`auth` 服务落地后应把绑定能力从 shell 收回。
+- **fd 权利是打开时快照**：`revoke` 后已打开的 fd 仍保留当时权利（Unix 语义）；需要立即
+  生效时由 `revoke --now`（节点 generation）使旧 fd 失效。
+- **快照回滚会恢复旧 GRANT_TABLE**：回滚是整卷恢复，授权表随快照一起回到过去；已撤销的
+  授权可能"复活"。这是备份/恢复语义，且回滚已被卷管理门禁限定为根目录管理员。
+- 演进：主体集可扩展为可衰减的能力句柄（带 caveat 的 token），支持过期与路径前缀；
+  `grant/revoke` 事件走独立审计通道；POSIX 层的 `chmod/chown` 只作为兼容前端。

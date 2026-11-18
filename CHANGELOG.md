@@ -29,12 +29,24 @@
   `SYS_PRINCIPAL_INFO`。
 - **MFS8 卷拒绝挂载**（不再自动重格），需显式 `mfs.migrate` 或 `mkfs.mfs`。
 
+### 安全修复（对抗性探针 SEC-1..10 驱动）
+
+- **卷级管理操作越权**：`SNAP/SNAPLIST/SNAPRESTORE/MIGRATE/GC/FSCK/SYNC/MKFS/
+  SETPRIMARY/STAT` 原先只按 tag 分发，任何能向 mfs_srv 发消息的域（含低权运行期域）
+  都能调用。现在统一要求**当前卷根目录 `ADMIN`**，且未绑定域在卷切换前即被拒；
+  MFS8 迁移降级循环用「已绑定且非 guest」粗筛。
+- **新建卷根目录对 guest 授权过宽**：由 `MFS_R_ALL` 收紧为 `TRAVERSE|READ`。此前
+  guest 凭根目录 `ADMIN` 可删除任意根级条目、调用卷级管理操作（与迁移后的授权不一致）。
+- **app 自测启动竞态**：先等 `init` 完成主体绑定再跑权限/卷级用例，避免以 guest 身份
+  误判文件系统故障。
+
 ### 验证
 
 - `make fmt` / `make clippy` 全绿；内核单测 72 passed。
 - QEMU 全量回归 `REGRESS_EXIT=0`：FS-13 改为 grant/revoke + GC 持久性；
   FS-34..37 改为 principal 语义（无 grant → `EPERM`、授权可读、非属主授权/撤销 → `EPERM`、
-  `ENOENT` 可区分）；`cap-audit: domains=28 caps=124 violations=0`。
+  `ENOENT` 可区分）；SEC-1..10 先测出 `1110011011`（SEC-4/5/8 被突破），加固后
+  `1111111111`；`cap-audit: domains=28 violations=0`。
 - **提示**：`make iso` 不构建 `hello.mex`，跑回归前需 `make hello`。
 
 ## [Unreleased] — 2026-11-15
