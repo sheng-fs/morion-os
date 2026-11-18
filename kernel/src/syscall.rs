@@ -232,6 +232,18 @@ pub const SYS_PRINCIPAL_OF: u64 = 72;
 /// 成功把固定 40 字节的 [`crate::device::DeviceRec`] 写入缓冲并返回 `1`；
 /// 无权限 / 索引越界 / 缓冲非法返回 `0`。门禁 `Capability::DeviceAdmin`。
 pub const SYS_DEVICE_ENUM: u64 = 73;
+/// 从**通用 DMA 池**申请物理连续、零初始化的缓冲（1C）:
+/// `rdi = 字节数`、`rsi = 用户输出指针`（写回 24 字节 `{vaddr, paddr, len}`）。
+///
+/// 按 4 KiB 向上取整; 单次最多 256 KiB、每域累计 1 MiB、全系统最多 64 个活动分配。
+/// 成功返回 `1`, 无权限 (`Capability::Dma`) / 超配额 / 无内存 / 坏指针返回 `0`。
+/// 实现在 [`crate::memory::dma::syscall_alloc`]。
+pub const SYS_DMA_ALLOC: u64 = 74;
+/// 释放本域经 `SYS_DMA_ALLOC` 得到的分配: `rdi = vaddr`, 成功返回 `1`, 否则 `0`。
+///
+/// 只允许释放本域登记过的地址。域销毁 / 原地重启时内核也会自动回收
+/// （[`crate::memory::dma::release_domain`]）。实现在 [`crate::memory::dma::syscall_free`]。
+pub const SYS_DMA_FREE: u64 = 75;
 
 /// 帧缓冲几何 (`SYS_FB_INFO` 写回用户的布局, 与用户态 `morion::syscall::FbInfo` 严格对应)。
 #[repr(C)]
@@ -1190,6 +1202,8 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         SYS_DEVICE_INFO => crate::device::syscall_info(a1, a2, a3),
         SYS_DEVICE_GRANT => crate::device::syscall_grant(a1, a2, a3),
         SYS_DEVICE_ENUM => crate::device::syscall_enum(a1, a2, a3),
+        SYS_DMA_ALLOC => crate::memory::dma::syscall_alloc(a1, a2),
+        SYS_DMA_FREE => crate::memory::dma::syscall_free(a1),
         SYS_ENCLAVE_MAP => crate::device::syscall_enclave_map(a1, a2, a3),
         SYS_ENCLAVE_DETACH => crate::device::syscall_enclave_detach(a1, a2, a3),
         // 身份模型 (Principal + Grant): 内核只保存/搬运域的主体集, 不解释其语义。

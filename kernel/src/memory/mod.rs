@@ -5,5 +5,6 @@
 //!
 //! 后续阶段将补充: 地址空间管理、页表回收、按需映射等。
 
+pub mod dma;
 pub mod frame_allocator;
 pub mod paging;

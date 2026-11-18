@@ -132,6 +132,8 @@ pub fn destroy(id: u64) -> bool {
     crate::ipc::remove_domain(id);
     crate::pager::remove_domain(id);
     crate::irq::remove_domain(id);
+    // DMA 池必须在本域的 PML4 仍可取时回收 (逐页解映射 + 归还物理帧)。
+    crate::memory::dma::release_domain(id);
     // 3. 摘除域表槽位 (取回 pml4, 供后面释放用)。
     let pml4 = {
         let mut domains = DOMAINS.lock();
@@ -157,6 +159,9 @@ pub fn destroy(id: u64) -> bool {
 ///
 /// 返回 `false` = 该域不存在。
 pub fn reset(id: u64) -> bool {
+    // 先回收该域的 DMA 池分配: 之后 `free_user_space` 会遍历整棵用户页表,
+    // DMA 帧不走引用计数, 若留到那时会被当成"本域独占帧"重复释放。
+    crate::memory::dma::release_domain(id);
     let pml4 = {
         let domains = DOMAINS.lock();
         match domains.get(id as usize).and_then(|slot| slot.as_ref()) {

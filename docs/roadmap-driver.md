@@ -48,9 +48,9 @@
 **缺口**
 
 - **设备 bring-up 曾是内核专属**（D1 已解决）：原 `kernel/src/nvme.rs` 写死了"DMA 7 页 / BAR0 4 页 / 3 条 MSI-X / 配置结构 + 约定虚拟地址" —— 加新驱动**必须改内核**。现已抽成通用 [`device.rs`](../kernel/src/device.rs)（`DeviceGrant` + `grant()`），NVMe 只剩一条声明式需求。
-- **没有通用 DMA 池原语**：内核直接 `frame_allocator` 分配物理连续帧、写进设备配置结构交出去；用户驱动没有"申请物理连续 DMA 缓冲"的正规通道。
+- **没有通用 DMA 池原语**：内核直接 `frame_allocator` 分配物理连续帧、写进设备配置结构交出去；用户驱动没有"申请物理连续 DMA 缓冲"的正规通道。**→ 1C 已落地**：`SYS_DMA_ALLOC/FREE(74/75)` + `Capability::Dma`，物理连续、零初始化、按域配额、域退出自动回收；驱动尚未迁移到该池（见 D2c）。
 - **没有 I/O 端口通道**：无 `SYS_IO_IN/OUT`，无 I/O 端口能力 —— 纯 port-mapped 设备（如部分旧网卡/串口）无从下手。**→ 已由 D0 补上**：`Capability::IoPort(base, len)` + 既有 `SYS_PORT_*`（22–25）门禁。
-- **没有设备注册表 / 资源描述标准**：设备命名、BAR 资源、IRQ 的"标准化描述"不存在。**→ 资源描述标准已由 D1/D1b 补上**：`DeviceGrant` 即标准化描述（BAR + 连续 DMA 块 + MSI-X 参数 + `label` 命名），D1b 又加了域→设备绑定表（`domain → bus/dev/func`）。**→ 1B 已落地只读注册表**：`devmgr_srv`(28) + `SYS_DEVICE_ENUM(73)` + `dev.list/dev.info`；claim / 热插拔 / 持久化仍缺（1C/1D）。
+- **没有设备注册表 / 资源描述标准**：设备命名、BAR 资源、IRQ 的"标准化描述"不存在。**→ 资源描述标准已由 D1/D1b 补上**：`DeviceGrant` 即标准化描述（BAR + 连续 DMA 块 + MSI-X 参数 + `label` 命名），D1b 又加了域→设备绑定表（`domain → bus/dev/func`）。**→ 1B 已落地只读注册表**：`devmgr_srv`(28) + `SYS_DEVICE_ENUM(73)` + `dev.list/dev.info`；claim / 热插拔 / 持久化仍缺（1D）。
 - **域号扩容**（N0 / D3 已做）：`domain::BOOT_DOMAINS` 原为 16，0..15 全部分配（block=5 / fat32=6 /
   app=7 / shell=8 / mount=9 / tmpfs=10 / mfs=11 / ext2=12 / exfat=13 / init=14 / gfx=15）。**N0** 扩到
   **17** 给 `net_srv`(16) 腾号、**D3** 扩到 **18** 给 `virtio_blk_srv`(17) 腾号、**D4** 扩到 **19** 给
@@ -69,7 +69,7 @@
 | # | 问题 | 候选 | 决定 |
 |---|---|---|---|
 | D1 | 设备授权形态 | (a) 继续在内核加设备专属代码；(b) **通用 `SYS_DEVICE_*` 原语 + 资源描述结构** | **(b)**：内核按 PCI 地址解析 BAR/能力、分配 DMA 池、配置 MSI-X，把 `Mmio/Dma/Irq` 能力 + 资源描述交给请求域；`nvme.rs` 降为**第一个消费者**。这是 E1/E2 的直接前置 |
-| D2 | 用户态 DMA 内存 | (a) 内核代分配物理连续帧写进配置结构；(b) **用户态 `SYS_DMA_ALLOC`**（物理连续 + 帧锁定） | **(b)**：驱动自己申请，内核只保证"物理连续 + 不被回收"；飞地的 DMA 窗口也复用同一原语 |
+| D2 | 用户态 DMA 内存 | (a) 内核代分配物理连续帧写进配置结构；(b) **用户态 `SYS_DMA_ALLOC`**（物理连续 + 帧锁定） | **(b)**：驱动自己申请，内核只保证"物理连续 + 不被回收"；飞地的 DMA 窗口也复用同一原语。**✅ 1C 已落地**：单次 ≤256 KiB、每域 ≤1 MiB、64 个活动分配、固定 VA 窗口、域退出回收；驱动迁移与 IOMMU 登记见 D2c |
 | D3 | 端口 I/O | (a) 不做；(b) `SYS_IO_IN/OUT` + `Capability::IoPort(range)` | **按需 (b)**：不阻塞主线，但补上 port-mapped 设备的通道（低优先） |
 | D4 | 驱动代码复用 | (a) 各服务各写一份；(b) **抽 `libdevice` crate**，服务形态与直通形态共享核心 | **(b)**：寄存器/队列/协议与运行时解耦，两种形态共享 ≥90% 代码（对应 README「Anykernel 双形态」） |
 | D5 | 飞地隔离基础 | (a) IOMMU(VT-d)；(b) CHERI | **先 (a) IOMMU**：QEMU 可验、无需特殊硬件；CHERI 作为将来的可选增强 |
@@ -224,6 +224,18 @@
 - 取证：`NET4 tcp OK, handshake+data selftest OK, peer refused(RST)` +
   `net: arp cache aging OK, hits=3 ttl_ms=30000`；`NET1`/`NET2`/`NET3` 不变。
 - 不做（明确排除）：重传 / 拥塞控制 / 窗口管理 / 连接状态机（仅最小握手 + 单段数据）、TCP 选项。
+
+### D2c — 通用 DMA 池（1C）✅ 已完成
+
+- **内核**：新增 `memory::dma`，`SYS_DMA_ALLOC(74)` / `SYS_DMA_FREE(75)`，门禁
+  `Capability::Dma`（kind 11，当前只授自测域 app）。
+- **约束**：4 KiB 向上取整；单次 ≤256 KiB；每域 ≤1 MiB；全系统 ≤64 个活动分配；
+  物理连续、零初始化；固定 `USER_SPACE_BASE + 16 MiB` 的 1 MiB VA 窗口。
+- **回收**：`SYS_DMA_FREE` 逐页解映射 + 归还帧；`domain::destroy` / `domain::reset`
+  自动 `release_domain`。
+- **验证**：app `DMA1 alloc/write/read/free OK`；内核 73 tests；全量回归绿。
+- **下一步**：驱动迁移到该池，并在分配时把物理范围登记给 IOMMU（当前池只保证
+  物理连续，不建 IOVA 叶项）。
 
 ### D2 — LibDevice 双形态 ✅ 首批已完成（驱动底座）
 - 新 crate [`user/libdevice/`](../../user/libdevice)（`#![no_std]`，零依赖）：把**与"我在服务进程

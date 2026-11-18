@@ -72,14 +72,29 @@
 - **文档**：README / roadmap-driver / dev-reference / shell-reference / app-dev-guide /
   dev-workflow 同步 1B/3A/4A 现状。
 
+### 并行收口 Wave 2（DMA 池 / syscall fuzz）
+
+- **1C 通用 DMA 池**：新增 `kernel/src/memory/dma.rs`、`SYS_DMA_ALLOC(74)` /
+  `SYS_DMA_FREE(75)`、`Capability::Dma`（kind 11，当前只授 app）；物理连续、零初始化、
+  单次 ≤256 KiB、每域 ≤1 MiB、全系统 ≤64 个活动分配；固定 16 MiB VA 窗口；
+  `domain::destroy/reset` 自动回收。app 自测 `DMA1 alloc/write/read/free OK`。
+- **4B syscall fuzz**：hello 新增固定种子 xorshift64 fuzz 模式；`scripts/fuzz-syscall.sh`
+  在 QEMU 里注入 `/tmp/fuzz.go` 开关并等待 `FUZZ OK calls=2000`，扫描 PANIC/缺页/FAILED；
+  未分配号与只读查询类边界参数，黑名单排除破坏性调用。
+- **文档**：dev-reference（syscall 74/75、#116）、roadmap-driver（D2c）、README、
+  dev-workflow 同步。
+
 ### 验证
 
-- `make fmt` / `make clippy` 全绿；内核单测 70 passed；libdevmodel 10 passed。
+- `make fmt` / `make clippy` 全绿；内核单测 73 passed；libdevmodel 10 passed。
+- 全量 QEMU 回归 `REGRESS_EXIT=0`，`DMA1 alloc/write/read/free OK`，
+  `cap-audit: domains=29 caps=129 violations=0`。
+- `bash scripts/fuzz-syscall.sh`：`FUZZ OK calls=2000 seed=0x9e3779b97f4a7c15`，无故障行。
 - `bash scripts/ci-matrix.sh --build-only`：default / nogui / safe / install 四变体 PASS。
 - QEMU 全量回归 `REGRESS_EXIT=0`：FS-13 改为 grant/revoke + GC 持久性；
   FS-34..37 改为 principal 语义（无 grant → `EPERM`、授权可读、非属主授权/撤销 → `EPERM`、
   `ENOENT` 可区分）；SEC-1..10 先测出 `1110011011`（SEC-4/5/8 被突破），加固后
-  `1111111111`；`cap-audit: domains=29 caps=128 violations=0`；`devmgr: enumerated 7 device(s)`。
+  `1111111111`；`devmgr: enumerated 7 device(s)`。
 - **提示**：`make iso` 不构建 `hello.mex`，跑回归前需 `make hello`。
 
 ## [Unreleased] — 2026-11-15

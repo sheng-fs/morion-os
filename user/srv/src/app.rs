@@ -3535,7 +3535,74 @@ pub fn run() {
         return;
     }
 
+    // 37. DMA1 (1C): 通用 DMA 池 —— 物理连续、零初始化、按域配额 (alloc/write/read/free)。
+    if dma1_pool().is_none() {
+        return;
+    }
+
     println("app: SELFTEST DONE");
+}
+
+/// DMA1 (1C): 通用 DMA 池自测。
+///
+/// 8 KiB 分配 → 断言地址与长度页对齐、非 0、且内容为零 (零初始化) → 写满 0xA5 →
+/// 读回逐字节校验 → 释放; 再申请 4 KiB 成功并释放。任何一步失败打印 `FAILED`
+/// (回归据此判定), 成功打印 `app: DMA1 alloc/write/read/free OK`。
+fn dma1_pool() -> Option<()> {
+    const PAGE: u64 = 4096;
+
+    let buf = match sys_dma_alloc(8 * PAGE) {
+        Some(b) => b,
+        None => {
+            println("app: DMA1 alloc 8 KiB FAILED");
+            return None;
+        }
+    };
+    let aligned = |a: u64| a != 0 && a.is_multiple_of(PAGE);
+    if !aligned(buf.vaddr) || !aligned(buf.paddr) || buf.len != 8 * PAGE {
+        println("app: DMA1 address/len not page-aligned FAILED");
+        return None;
+    }
+    // 安全第一步: 新分配必须是全零, 否则说明帧未清零 (跨域数据泄露)。
+    unsafe {
+        let dst = core::slice::from_raw_parts_mut(buf.vaddr as *mut u8, buf.len as usize);
+        if dst.iter().any(|&b| b != 0) {
+            println("app: DMA1 buffer not zeroed FAILED");
+            return None;
+        }
+        dst.fill(0xA5);
+    }
+    unsafe {
+        let src = core::slice::from_raw_parts(buf.vaddr as *const u8, buf.len as usize);
+        if src.iter().any(|&b| b != 0xA5) {
+            println("app: DMA1 readback mismatch FAILED");
+            return None;
+        }
+    }
+    if !sys_dma_free(buf.vaddr) {
+        println("app: DMA1 free 8 KiB FAILED");
+        return None;
+    }
+
+    // 释放后配额/游标应可复用: 再拿 4 KiB 并归还。
+    let small = match sys_dma_alloc(4 * PAGE) {
+        Some(b) => b,
+        None => {
+            println("app: DMA1 realloc 4 KiB FAILED");
+            return None;
+        }
+    };
+    if small.len != 4 * PAGE || !aligned(small.vaddr) || !aligned(small.paddr) {
+        println("app: DMA1 realloc address/len FAILED");
+        return None;
+    }
+    if !sys_dma_free(small.vaddr) {
+        println("app: DMA1 free 4 KiB FAILED");
+        return None;
+    }
+
+    println("app: DMA1 alloc/write/read/free OK");
+    Some(())
 }
 
 /// FS-34..37: Principal + Grant 的端到端自测 (见调用点注释)。

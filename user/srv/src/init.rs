@@ -95,13 +95,13 @@ enum Rule {
 
 /// 最小权限策略 (② 能力审计): **按种类**登记规则; 未登记的种类一律拒绝。
 ///
-/// 覆盖内核当前全部 11 种能力 (`CAP_KIND_SEND_TO/MAP_INTO/IRQ/MMIO/SPAWN/FB/IO_PORT/NET/IDENTITY/IDENTITY_BIND/DEVICE_ADMIN`)。
+/// 覆盖内核当前全部 12 种能力 (`CAP_KIND_SEND_TO/MAP_INTO/IRQ/MMIO/SPAWN/FB/IO_PORT/NET/IDENTITY/IDENTITY_BIND/DEVICE_ADMIN/DMA`)。
 /// 今后新增能力种类而这里没登记时, `holder_allowed` 的兜底分支会把它判成违规 ——
 /// 不会再像旧策略那样"白名单外的种类默认放行"。
 ///
 /// 判据来源: 内核 `main.rs` / `device.rs` 引导期 `cap::grant` 的实际签发
 /// (域号见 `main.rs` 的域布局注释)。
-const POLICY: [(u64, Rule); 11] = [
+const POLICY: [(u64, Rule); 12] = [
     // 常规流通能力: 任意域 (含动态 spawn) 可持有。
     (CAP_KIND_SEND_TO, Rule::Routine),
     (CAP_KIND_MAP_INTO, Rule::Routine),
@@ -130,6 +130,8 @@ const POLICY: [(u64, Rule); 11] = [
     (CAP_KIND_IDENTITY_BIND, Rule::Only(&[8, 14])),
     // 设备管理: 只读枚举已授权设备, 仅 devmgr_srv(28)。
     (CAP_KIND_DEVICE_ADMIN, Rule::Only(&[28])),
+    // 通用 DMA 池: 现阶段只授予自测域 app(7); 驱动接入池时再按需加域。
+    (CAP_KIND_DMA, Rule::Only(&[7])),
 ];
 
 /// 正向要求: 这些域**必须**持有这些能力 (缺了说明授权遗漏或审计读取失灵)。
@@ -137,12 +139,13 @@ const POLICY: [(u64, Rule); 11] = [
 /// 有它"审计通过"才不是空话 —— 若 `SYS_CAP_AUDIT` 读不到任何能力 (门禁拒了 / 编码坏了),
 /// 这些条目会立刻暴露成 `MISSING`。只选**无条件**签发的能力 (不依赖是否探测到某台
 /// PCI 设备), 故任意测试配置下都成立; 设备相关的 MMIO 不能放进这里 (无该网卡时合法缺失)。
-const REQUIRED: [(u64, u64); 17] = [
+const REQUIRED: [(u64, u64); 18] = [
     (4, CAP_KIND_IRQ),            // kbd: IRQ1 (无条件)
     (5, CAP_KIND_IO_PORT),        // block: IDE 端口区间 (无条件)
     (6, CAP_KIND_SEND_TO),        // fat32_srv → block_srv
     (6, CAP_KIND_IDENTITY),       // fat32_srv: 写权限按主体判定
     (7, CAP_KIND_SPAWN),          // app
+    (7, CAP_KIND_DMA),            // app: 通用 DMA 池自测 (1C)
     (8, CAP_KIND_SPAWN),          // shell
     (8, CAP_KIND_IDENTITY_BIND),  // shell: 登录会话主体绑定 (auth 落地前的代理)
     (9, CAP_KIND_IDENTITY),       // mount_srv: 挂载门禁按主体判定
@@ -429,6 +432,7 @@ fn cap_name(kind: u64) -> &'static str {
         CAP_KIND_IDENTITY => "Identity",
         CAP_KIND_IDENTITY_BIND => "IdentityBind",
         CAP_KIND_DEVICE_ADMIN => "DeviceAdmin",
+        CAP_KIND_DMA => "Dma",
         _ => "Unknown",
     }
 }

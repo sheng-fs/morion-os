@@ -16,7 +16,11 @@
 use morion::identity;
 use morion::syscall::{
     domain_id, print, print_hex, print_u64, println, sys_alloc_page, sys_principal_bind,
-    sys_principal_info, sys_principal_of, sys_share_page,
+    sys_principal_info, sys_principal_of, sys_share_page, syscall_raw, SYS_CAP_AUDIT,
+    SYS_CAP_LOOKUP, SYS_CONSOLE_READY, SYS_DEVICE_CONFIG_READ, SYS_DEVICE_ENUM, SYS_DEVICE_INFO,
+    SYS_DOMAIN_ALIVE, SYS_DOMAIN_COUNT, SYS_FB_INFO, SYS_FRAME_FREE, SYS_LOG_OLDEST, SYS_LOG_TOTAL,
+    SYS_NET_OWNER, SYS_PCI_INFO, SYS_PRINCIPAL_INFO, SYS_PRINCIPAL_OF, SYS_TRY_RECV, SYS_UNAME,
+    SYS_VIRT_TO_PHYS,
 };
 use morion::vfs;
 
@@ -66,7 +70,155 @@ pub extern "C" fn morion_main(_domain_id: u64) {
     print(", 入口 = 0x");
     print_hex(morion::_start as *const () as usize as u64);
     println("");
+    if fuzz_enabled() {
+        fuzz_syscalls();
+        return;
+    }
     perm_selftest();
+}
+
+/// syscall fuzz 的模式开关。
+///
+/// shell 的 `run` 只把整行余下部分当**文件路径**, 没有 argv 传递 —— 所以没法用
+/// `run hello fuzz 5000` 传参。这里用**固定模式**: 开机后由 `scripts/fuzz-syscall.sh`
+/// 先 `touch /tmp/fuzz.go`, 存在该开关才跑 fuzz。
+///
+/// 放在 `/tmp` (tmpfs) 而非 `/mfs`: tmpfs 每次启动清零, 不会残留到之后回归里
+/// FS-27/28 的 hello 实例, 也没有跨主体授权问题。
+const FUZZ_GATE: &str = "/tmp/fuzz.go";
+/// 固定种子 —— 确定性: 同一镜像每轮跑出完全相同的调用序列, 失败可复现。
+const FUZZ_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+/// 默认调用次数与硬上限 (无 argv 覆盖, 用固定默认值; 上限防止将来可配时跑飞)。
+const FUZZ_DEFAULT_CALLS: u64 = 2000;
+const FUZZ_MAX_CALLS: u64 = 20_000;
+
+/// 边界参数池 (下标由 PRNG 选): 0 / 1 / `u64::MAX` / `u64::MAX-1` /
+/// 用户空间**外**的地址 / 用户空间**内**但未映射的地址。
+///
+/// 用户空间是 `0x80_0000_0000..0x100_0000_0000`; 镜像与栈都在前 ~4.1 MiB,
+/// 故 `0x80_0050_0000` (基址 + 5 MiB) 稳定落在空洞里 —— 用来验证内核的
+/// `user_buf_ok` 逐页校验, 而不是让 Ring0 缺页。
+const FUZZ_ARGS: [u64; 6] = [
+    0,
+    1,
+    u64::MAX,
+    u64::MAX - 1,
+    0x4000_0000,
+    0x0000_0080_0050_0000,
+];
+
+/// **只读查询类** syscall 白名单 —— 全部对参数做范围/能力校验, 不会改全局状态。
+///
+/// 刻意排除: `SYS_EXIT` / `SYS_POWEROFF` / `SYS_REBOOT` / `SYS_SPAWN*` /
+/// `SYS_DOMAIN_DESTROY` / `SYS_PRINCIPAL_BIND` / `SYS_DEVICE_GRANT` / `SYS_MAP_MMIO` /
+/// `SYS_IRQ_*` / `SYS_ENCLAVE_*` / `SYS_DMA_*` / 端口 I/O / 页映射 / 能力签发与转移 /
+/// 任何写盘或阻塞调用 (`SYS_RECV` / `SYS_KEY_READ` / `SYS_IRQ_WAIT` / `SYS_SLEEP`)。
+const FUZZ_QUERIES: [u64; 19] = [
+    SYS_VIRT_TO_PHYS,
+    SYS_CAP_LOOKUP,
+    SYS_DOMAIN_COUNT,
+    SYS_FRAME_FREE,
+    SYS_DOMAIN_ALIVE,
+    SYS_FB_INFO,
+    SYS_CONSOLE_READY,
+    SYS_DEVICE_CONFIG_READ,
+    SYS_UNAME,
+    SYS_DEVICE_INFO,
+    SYS_CAP_AUDIT,
+    SYS_TRY_RECV,
+    SYS_NET_OWNER,
+    SYS_LOG_TOTAL,
+    SYS_PCI_INFO,
+    SYS_LOG_OLDEST,
+    SYS_PRINCIPAL_INFO,
+    SYS_PRINCIPAL_OF,
+    SYS_DEVICE_ENUM,
+];
+
+/// xorshift64: 确定性 PRNG (不依赖宿主随机源, 客户机内自足)。
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+/// 取一个边界参数; `buf` 是本域一个已映射、可写的合法缓冲指针 (4 × u64)。
+fn fuzz_arg(rng: &mut XorShift64, buf: u64) -> u64 {
+    let r = rng.next();
+    match r % 8 {
+        0 => buf,     // 合法缓冲 (查询类会真的写回)
+        1 => buf + 1, // 合法但未对齐
+        2..=6 => FUZZ_ARGS[((r >> 8) as usize) % FUZZ_ARGS.len()],
+        _ => r, // 完全随机
+    }
+}
+
+/// 未分配 / 未知 syscall 号: 11、15..=20 (旧终端输入, 已退役)、27、76..=127。
+fn unknown_syscall(r: u64) -> u64 {
+    const RETIRED: [u64; 8] = [11, 15, 16, 17, 18, 19, 20, 27];
+    let x = r % 60;
+    if x < RETIRED.len() as u64 {
+        RETIRED[x as usize]
+    } else {
+        76 + (x - RETIRED.len() as u64) // 0..=51 → 76..=127
+    }
+}
+
+/// fuzz 模式开关存在时跑一轮确定性 syscall 边界测试, 最后打印 `FUZZ OK` marker。
+///
+/// 每次调用后**不做任何假设** (返回值一律丢弃): 只要求内核仍能继续响应本次调用 ——
+/// 若内核 panic / 缺页 / 挂死, 后面的调用与 marker 都不会出现, 脚本据此判失败。
+fn fuzz_syscalls() {
+    let calls = FUZZ_DEFAULT_CALLS.min(FUZZ_MAX_CALLS);
+    let mut rng = XorShift64(FUZZ_SEED);
+    // 合法的 4 × u64 缓冲 (查询类 syscall 会把结果写回这里)。
+    let mut scratch = [0u64; 4];
+    let buf = scratch.as_mut_ptr() as u64;
+
+    print("fuzz: start calls=");
+    print_u64(calls);
+    print(" seed=0x");
+    print_hex(FUZZ_SEED);
+    println("");
+
+    let mut done = 0u64;
+    while done < calls {
+        let r = rng.next();
+        let sysno = if r & 1 == 0 {
+            FUZZ_QUERIES[((r >> 8) as usize) % FUZZ_QUERIES.len()]
+        } else {
+            unknown_syscall(r >> 16)
+        };
+        let a1 = fuzz_arg(&mut rng, buf);
+        let a2 = fuzz_arg(&mut rng, buf);
+        let a3 = fuzz_arg(&mut rng, buf);
+        // 返回值不参与判定: 边界调用的"正确结果"就是不把内核弄崩。
+        let _ = unsafe { syscall_raw(sysno, a1, a2, a3) };
+        done += 1;
+    }
+
+    print("FUZZ OK calls=");
+    print_u64(calls);
+    print(" seed=0x");
+    print_hex(FUZZ_SEED);
+    println("");
+}
+
+/// fuzz 开关文件是否存在 (见 [`FUZZ_GATE`])。
+fn fuzz_enabled() -> bool {
+    let fd = vfs::open(FUZZ_GATE);
+    if fd == u64::MAX {
+        return false;
+    }
+    vfs::close(fd);
+    true
 }
 
 /// FS-34..37: 以**未绑定主体的运行期域**(mfs_srv 回退为 `guest`)跑 Principal + Grant

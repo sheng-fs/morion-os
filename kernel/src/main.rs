@@ -471,6 +471,8 @@ pub extern "C" fn kernel_main() -> ! {
     //   - shell: `run <path>` 命令 —— 让"可执行文件加载"成为用户可见的功能。
     // 新域默认零能力 —— 「能造进程」这张凭证只给需要它的域。
     cap::grant(app_domain, cap::Capability::Spawn);
+    // 授权: app 从通用 DMA 池取物理连续缓冲 (1C 自测; 驱动接入时再按需签发)。
+    cap::grant(app_domain, cap::Capability::Dma);
     cap::grant(shell_domain, cap::Capability::Spawn);
     // 授权: init (域 14, E3c 监督者) —— 造进程 + 从 FAT32 卷读服务镜像 (共用中转页) +
     // 经 mount_srv 解析路径 + 向 echo 发控制消息。它是唯一持有 `SYS_SPAWN_ELF_AT` 的域。

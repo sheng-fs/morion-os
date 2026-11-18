@@ -187,6 +187,8 @@ UEFI 固件
 | 71 | `SYS_PRINCIPAL_BIND` | `rdi=目标域, rsi=缓冲(4×u64)` | **绑定目标域主体集合**：门禁 `Capability::IdentityBind`（init 绑定信任根、shell 过渡登录代理；`auth` 落地后只留 init/auth）。只读的 `Identity` 不能绑定；返回 1/0 |
 | 72 | `SYS_PRINCIPAL_OF` | `rdi=目标域, rsi=缓冲(4×u64)` | **查询指定域主体集合**：门禁 `Capability::Identity`（只读；mfs_srv / mount_srv / fat32_srv）。按 IPC `msg.from` 取发起者，请求里自报身份不可信；未绑定域回退为 `guest`，域不存在返回 0 |
 | 73 | `SYS_DEVICE_ENUM` | `rdi=索引, rsi=缓冲(40 B)` | **枚举一台已授权设备**（设备管理器 1B）：门禁 `Capability::DeviceAdmin`（只授予 `devmgr_srv`(28)）。成功写回固定 40 B `DeviceRec`（owner/BDF/VID:PID/class/BAR/DMA/MSI-X）并返回 1；越界/无权限/坏缓冲返回 0 |
+| 74 | `SYS_DMA_ALLOC` | `rdi=字节数, rsi=输出(24 B)` | **通用 DMA 池分配**（1C）：门禁 `Capability::Dma`（当前只授 app(7)）。4 KiB 向上取整，单次 ≤256 KiB、每域 ≤1 MiB、全系统 ≤64 个活动分配；物理连续、零初始化，映射到 `USER_SPACE_BASE+16 MiB` 的 1 MiB 窗口；写回 `{vaddr,paddr,len}` 并返回 1，失败 0 |
+| 75 | `SYS_DMA_FREE` | `rdi=vaddr` | **通用 DMA 池释放**：只允许释放本域登记过的地址；逐页解映射 + 归还物理帧，返回 1/0。域销毁 / 原地重启时内核自动回收该域全部分配 |
 
 ### MSR 配置（`syscall::init()`）
 
@@ -730,3 +732,4 @@ MSI/MSI-X 的物理形式是**设备向 LAPIC 的「中断消息」地址写一�
 | 113 | **身份残渣清理**：删除内核 `Cred` 表与 `SYS_CRED` 处理臂/用户态包装；`Identity` / `IdentityBind` 拆成读写两张能力，`mfs_srv`/`mount_srv`/`fat32_srv` 只持只读；`mount_srv` 与 `fat32_srv` 的写/挂载门禁由 uid 0 改为「已绑定且非 guest」主体判定；shell 账户库改为 `name:principal:home`，删除 uid/gid 字段、`uid 0` 免密/特权路径与未知 uid 兼容；`SYSTEM_ROOT`→`SYSTEM_VOLUME`，MFS8 迁移映射为 `compat:N`；同步 README / architecture / design-identity / shell-reference / app-dev-guide / commands / roadmap 的历史标注与现状。 | ✅ |
 | 114 | **设备管理器 1B（只读注册表）**：新增引导域 28 `devmgr_srv`（`BOOT_DOMAINS` 28→29）；内核 `device::grant()` 把已授权设备登记到固定表，新增 `SYS_DEVICE_ENUM(73)` + `Capability::DeviceAdmin`（kind 10，仅域 28）；40 B `DeviceRec`（owner/BDF/VID:PID/class/BAR/DMA/MSI-X）；IPC `DLST/DINF/DPIN`；shell `dev.list` / `dev.info`。不做 claim/热插拔/持久化（1C/1D）。验证：`make check`、内核 70 tests、QEMU `dev.list` 5 台、`fs-regress` 全绿。 | ✅ |
 | 115 | **包管理 v1 激活 + CI 矩阵**：`pkg activate` 把当前代际各包 `bin/*` 链接到 `/mfs/apps`，`install/remove/switch/rollback` 后自动激活，shell 启动时静默激活；`run` 查找顺序增加 `/mfs/apps`；`pkg selftest` 增加激活断言。新增 `scripts/ci-matrix.sh`（build-only / full / only，default/nogui/safe/install 变体，日志与汇总）。验证：`pkg selftest` → `PKG SELFTEST OK`；`ci-matrix --build-only` 四变体 PASS。 | ✅ |
+| 116 | **通用 DMA 池 1C + syscall fuzz 4B**：内核新增 `memory::dma`，`SYS_DMA_ALLOC(74)` / `SYS_DMA_FREE(75)` + `Capability::Dma`（kind 11，当前只授 app(7)）；4 KiB 向上取整、单次 ≤256 KiB、每域 ≤1 MiB、全系统 ≤64 个分配；物理连续、零初始化、固定 `USER_SPACE_BASE+16 MiB` 1 MiB 窗口；域销毁/原地重启自动回收。app 自测 `DMA1 alloc/write/read/free OK`。新增 `scripts/fuzz-syscall.sh` + hello 固定种子 xorshift64 fuzz：未分配号与只读查询类边界参数，黑名单排除破坏性调用；实测 `FUZZ OK calls=2000`、无 PANIC/缺页。验证：内核 73 tests、全量回归绿、`cap-audit domains=29 caps=129 violations=0`。 | ✅ |

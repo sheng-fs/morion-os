@@ -63,6 +63,11 @@ pub enum Capability {
     /// `device::grant()` 时登记的设备描述表，而不是任意 PCI 设备 —— 最小特权：
     /// 能列出"给了谁什么"，不代表能 claim / 访问设备。
     DeviceAdmin,
+    /// 从**通用 DMA 池**申请物理连续缓冲的能力（`SYS_DMA_ALLOC` / `SYS_DMA_FREE`）。
+    ///
+    /// 无参数 —— 配额与地址窗口由内核按域统一管。现阶段只授予自测域 `app`，
+    /// 驱动接入通用池时再按需签发。
+    Dma,
 }
 
 /// 每域能力槽数量。
@@ -108,6 +113,8 @@ pub const CAP_KIND_IDENTITY: u64 = 8;
 pub const CAP_KIND_IDENTITY_BIND: u64 = 9;
 /// `DeviceAdmin`: 枚举已授权设备 (`SYS_DEVICE_ENUM`)，无参数。
 pub const CAP_KIND_DEVICE_ADMIN: u64 = 10;
+/// `Dma`: 通用 DMA 池 (`SYS_DMA_ALLOC` / `SYS_DMA_FREE`)，无参数。
+pub const CAP_KIND_DMA: u64 = 11;
 
 /// 把 `SYS_CAP_SEND` 的 `(kind, arg)` 解码成 `Capability`; 未知 `kind` 或
 /// `arg` 越界返回 `None`。
@@ -126,6 +133,7 @@ pub fn decode(kind: u64, arg: u64) -> Option<Capability> {
         CAP_KIND_IDENTITY => Some(Capability::Identity),
         CAP_KIND_IDENTITY_BIND => Some(Capability::IdentityBind),
         CAP_KIND_DEVICE_ADMIN => Some(Capability::DeviceAdmin),
+        CAP_KIND_DMA => Some(Capability::Dma),
         // `IoPort`: `(base << 16) | len`。要求 len != 0、base/len 各占 16 位，
         // 且 `base + len <= 0x1_0000`（区间不越过端口空间末尾，否则永远匹配不上）。
         CAP_KIND_IO_PORT if arg >> 32 == 0 && arg & 0xFFFF != 0 => {
@@ -167,6 +175,7 @@ pub fn pack_audit(cap: Capability) -> u64 {
         Capability::Identity => (CAP_KIND_IDENTITY, 0),
         Capability::IdentityBind => (CAP_KIND_IDENTITY_BIND, 0),
         Capability::DeviceAdmin => (CAP_KIND_DEVICE_ADMIN, 0),
+        Capability::Dma => (CAP_KIND_DMA, 0),
         Capability::IoPort(base, len) => (CAP_KIND_IO_PORT, ((base as u64) << 16) | len as u64),
         Capability::Net(lo, hi) => (CAP_KIND_NET, ((lo as u64) << 16) | hi as u64),
     };
@@ -719,6 +728,10 @@ mod tests {
             decode(CAP_KIND_DEVICE_ADMIN, 123),
             Some(Capability::DeviceAdmin)
         );
+        // 通用 DMA 池能力: 无参数; 种类 11 → 打包成 `12 << 56`。
+        assert_eq!(pack_audit(Capability::Dma), 12 << 56);
+        assert_eq!(decode(CAP_KIND_DMA, 0), Some(Capability::Dma));
+        assert_eq!(decode(CAP_KIND_DMA, 123), Some(Capability::Dma));
 
         // 解出 `种类 + 1` 与参数后应能还原 (与 `decode` 的 `IoPort` 编码一致)。
         let packed = pack_audit(Capability::IoPort(0x70, 2));

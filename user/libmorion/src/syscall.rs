@@ -139,8 +139,17 @@ pub const SYS_PRINCIPAL_OF: u64 = 72;
 /// 成功返回 1 并把固定记录写入缓冲；无权限 / 越界 / 缓冲非法返回 0。
 /// 需 `Capability::DeviceAdmin`（只授予 devmgr_srv）；记录布局见 [`DeviceRec`]。
 pub const SYS_DEVICE_ENUM: u64 = 73;
+/// 从**通用 DMA 池**申请物理连续、零初始化的缓冲 (1C):
+/// `a1` = 字节数、`a2` = 输出缓冲 (24 字节 [`DmaBuf`])。成功返回 1, 失败 0。
+/// 需 `CAP_KIND_DMA` 能力; 见 [`sys_dma_alloc`]。
+pub const SYS_DMA_ALLOC: u64 = 74;
+/// 释放本域经 [`SYS_DMA_ALLOC`] 得到的缓冲: `a1` = vaddr, 成功返回 1, 失败 0。
+pub const SYS_DMA_FREE: u64 = 75;
 /// 读一台 PCI 设备记录 (Phase 0 / P0.3): `a1` = 索引、`a2` = 缓冲 (3 个 u64)。
 pub const SYS_PCI_INFO: u64 = 60;
+/// 查询本域可用设备 (D1b): `a1` = 设备选择 (`u64::MAX` = 本域设备), 返回打包的
+/// `vendor/device/class`; 无设备返回 0。需驱动资质, 普通程序只会拿到 0。
+pub const SYS_DEVICE_INFO: u64 = 52;
 /// ACPI S5 软关机 (真机 P0): 无参; 需 `Capability::Spawn`。
 pub const SYS_POWEROFF: u64 = 61;
 /// 硬重启 (真机 P0): 无参; 需 `Capability::Spawn`。
@@ -195,6 +204,19 @@ unsafe fn syscall(n: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         options(nostack)
     );
     ret
+}
+
+/// 直接发起一次系统调用 (任意号 / 任意参数)。
+///
+/// 供 **syscall fuzz** 与低权探针使用 —— 正常的 [syscall] 封装只暴露已登记调用,
+/// 这里让调用方可以验证"未知号 / 边界参数"在内核里是**安全失败**而不是崩溃。
+///
+/// # Safety
+///
+/// 调用方必须自行保证 `n` 不会触发破坏性操作 (关机 / 写盘 / 建域 …), 且参数符合
+/// 内核对该号的 ABI 约定。本函数不做任何校验 —— 它就是一条裸 `syscall` 指令。
+pub unsafe fn syscall_raw(n: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+    syscall(n, a1, a2, a3)
 }
 
 pub fn sys_yield() {
@@ -611,6 +633,8 @@ pub const CAP_KIND_IDENTITY: u64 = 8;
 pub const CAP_KIND_IDENTITY_BIND: u64 = 9;
 /// `DeviceAdmin`: 枚举已授权设备（`SYS_DEVICE_ENUM`），无参数。
 pub const CAP_KIND_DEVICE_ADMIN: u64 = 10;
+/// `Dma`: 通用 DMA 池（`SYS_DMA_ALLOC` / `SYS_DMA_FREE`），无参数。
+pub const CAP_KIND_DMA: u64 = 11;
 
 /// 「能力随 IPC 传递」: 把自己**持有**的能力委派给目标域 `to`, 成功返回 1。
 ///
@@ -712,6 +736,36 @@ pub struct DeviceRec {
 /// 需 `Capability::DeviceAdmin`（内核只授予 `devmgr_srv`）。越界 / 无权限返回 `false`。
 pub fn sys_device_enum(index: u64, buf: &mut [u8; DEVICE_REC_BYTES]) -> bool {
     unsafe { syscall(SYS_DEVICE_ENUM, index, buf.as_mut_ptr() as u64, 0) == 1 }
+}
+
+/// DMA 池分配描述（`SYS_DMA_ALLOC` 写回，24 字节）。
+///
+/// 与内核 `memory::dma::DmaBuf` 严格对应: `vaddr` 在本域、`paddr` 是设备可见的
+/// 物理基址（物理连续），`len` 为实际字节数（4 KiB 的整数倍）。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DmaBuf {
+    pub vaddr: u64,
+    pub paddr: u64,
+    pub len: u64,
+}
+
+/// 从通用 DMA 池申请 `bytes` 字节（4 KiB 对齐、物理连续、已清零）。
+///
+/// 需 `Capability::Dma`; 失败（无权限 / 超配额 / 无内存）返回 `None`。
+pub fn sys_dma_alloc(bytes: u64) -> Option<DmaBuf> {
+    let mut buf = DmaBuf::default();
+    let ret = unsafe { syscall(SYS_DMA_ALLOC, bytes, &mut buf as *mut DmaBuf as u64, 0) };
+    if ret == 1 {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+/// 释放 `vaddr` 处本域登记的 DMA 分配; 成功返回 `true`。
+pub fn sys_dma_free(vaddr: u64) -> bool {
+    unsafe { syscall(SYS_DMA_FREE, vaddr, 0, 0) == 1 }
 }
 
 /// 读第 `i` 台 PCI 设备记录 `[ids, 位置+class, bar0]`; 越界返回 `None` (Phase 0 / P0.3)。
