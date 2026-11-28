@@ -1153,13 +1153,23 @@ impl Xhci {
     // USB2 Hub（class 09）
     // -----------------------------------------------------------------------
 
-    /// 读 Hub 描述符（type 0x29，9 字节）。
+    /// 读 Hub 描述符（type 0x29）。
     fn hub_descriptor(&mut self, s: &mut Slot) -> Option<HubDesc> {
         // USB 3.x 的 Hub 描述符是 **12 字节**（比 USB 2.0 多 bHubHdrDecLat /
         // wHubDelay / DeviceRemovable）。真机实测：对 USB3 Hub 只请求 9 字节会被
         // **STALL**（EP0 cc=6），于是下游 1TB 盘永远扫不到。按 12 字节请求，
         // USB2 Hub 返回 9 字节短包也照常解析。
-        if !self.control(s, 0xA0, 6, (USB_DT_HUB as u16) << 8, 0, 12, true, s.data_pa) {
+        let mut ok = self.control(s, 0xA0, 6, (USB_DT_HUB as u16) << 8, 0, 12, true, s.data_pa);
+        if !ok {
+            // 个别 USB2 Hub 对"超长"请求直接 STALL（不是短包）。控制端点在下一条
+            // SETUP 会重新启动，所以再按 USB2 的 9 字节试一次，避免为了 USB3 反而
+            // 把原本能用的 USB2 Hub 弄丢。
+            ok = self.control(s, 0xA0, 6, (USB_DT_HUB as u16) << 8, 0, 9, true, s.data_pa);
+            if ok {
+                println("xhci: hub descriptor retried with 9 bytes - OK");
+            }
+        }
+        if !ok {
             return None;
         }
         Some(HubDesc {
