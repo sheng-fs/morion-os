@@ -4143,7 +4143,7 @@ fn serve_app(st: &mut Stack, now: u64) {
             continue;
         }
         if msg.tag != NETS_REQ_TAG {
-            let _ = sys_reply(0);
+            // 未知 tag 直接丢弃：回复 0 会与对端形成 0↔0 的无限回环。
             continue;
         }
         let req: NetSReq =

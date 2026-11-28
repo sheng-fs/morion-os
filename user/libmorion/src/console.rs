@@ -45,6 +45,16 @@ const TAB: u8 = 0x09;
 /// Ctrl+C：取消当前行。
 const CANCEL: u8 = 0x03;
 
+/// 进入「行编辑」态：**在打印提示符之前**调用。
+///
+/// 内核凭这个标志判断「当前输入行归谁」——别的域的日志会让输入行上移后再重画，
+/// 而不是直接追加到用户半截命令后面。若不提前置位，`print(prompt)` 与
+/// `readline()` 之间有一个窗口，异步日志会把提示符冲坏（真机上表现为
+/// 「输入框整行消失」）。本函数可重复调用（幂等）。
+pub fn begin_line_edit() {
+    sys_console_line_edit(true);
+}
+
 /// 阻塞读一行到 `buf`, 返回行长度 (字节, 不含换行); 失败返回 `u64::MAX`。
 ///
 /// - `prompt`：当前提示符，补全需要换行重画时用它重新打印；
@@ -58,7 +68,7 @@ const CANCEL: u8 = 0x03;
 pub fn readline(buf: &mut [u8], prompt: &str, commands: &[&str]) -> u64 {
     let mut len = 0usize;
     let mut cur = 0usize;
-    sys_console_line_edit(true);
+    begin_line_edit();
     loop {
         let c = match sys_key_read() {
             c if c <= 0xFF => c as u8,

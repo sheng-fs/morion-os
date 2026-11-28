@@ -48,6 +48,8 @@ shell: type 'help' for commands
 | `dev.rescan` / `dev.events` | `dev.rescan` \| `dev.events` | 手动重扫内核设备表并排队 `added` 事件；`dev.events` 取走并清空事件队列 |
 | `pkg` | `pkg build\|install\|remove\|list\|info\|generations\|rollback\|switch\|activate\|gc\|selftest` | Nix 式包管理：`.mpk` 构建/安装、代际切换/回滚、引用 GC；`activate` 把当前代际的 `bin/*` 链接到 `/mfs/apps` |
 | `dmesg` | `dmesg [-d ms] [-a] [-g pat] [path]` | 打印 / 导出控制台日志（Phase 0 / P0.1）：默认逐行慢打（便于 `Ctrl+C` 中止），`-d ms` 调行间延迟、`-a` 全速、`-g pat` 只打含该子串的行并报匹配行数；带 `path` 则把日志写入文件（如 `dmesg /boot.log`）。日志在内核 64 KiB 环形缓冲里，满了挤掉最老 —— 真机（无串口）靠它把日志带出机器 |
+| `diag` | `diag` | 一次性诊断：打印版本、卷表/挂载、网络、PCI，并按 `xhci/kbd/hub/usb/nvme/block/mount/net` 分段过滤**开机以来**的日志。所有分段共用同一个日志快照，后一段不会把前一段自己的输出读进来。真机测试优先跑这一条 |
+| `kbdtest` | `kbdtest [秒数]` | 轮询内核按键队列并回显原始字节（`key=0x.. dec=.. 'c'`）。PS/2 与外接 USB HID 键盘最终都进同一条队列：能打印字节即证明「驱动 → 内核键队列」通；默认 10 秒，`Ctrl+C` 提前结束 |
 | `cd` | `cd [path]` | 切换工作目录，默认 `/` |
 | `mkdir` | `mkdir <path>` | 创建目录 |
 | `touch` | `touch <file>` | 创建空文件（已存在则等价打开，不报错） |

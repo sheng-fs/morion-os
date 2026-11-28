@@ -8,7 +8,7 @@
 - 本文件区分「QEMU 通过」「真机通过」「未测」「阻塞」「未实现」五种状态。
 - 每次刷盘做完真机测试后，回来更新对应行（日期、镜像版本、结果），不要只在聊天里说。
 
-最后更新：2026-11-27
+最后更新：2026-11-28
 
 ## 0. 状态口径
 
@@ -51,6 +51,11 @@
 | NOGUI 构建终屏 | `[仅QEMU]` | QEMU screendump + 串口 `app: NOGUI build - gfx self-tests skipped` | 真机 NOGUI 镜像：一路文字日志，最后停在 shell 提示符 |
 | SAFE 构建终屏 | `[仅QEMU]` | QEMU screendump | 真机 SAFE 镜像：只暴露启动盘链上的块控制器，文字控制台可用 |
 | `input_srv` 骨架（域 29） | `[仅QEMU]` | INJECT / POLL / SET_FOCUS 自测；shell 打印 `input_srv: focus wired` | 真机确认服务启动、shell 不阻塞；接真实键盘事件是下一步，不算本轮缺口 |
+| IPC 未知 tag 回环刷屏（`nvme: unexpected tag=0`） | `[仅QEMU]` | 2026-11-28：block/ahci/xhci/net/netstack/r8169/intel_nic 对未知 tag 一律丢弃不回复；QEMU 回归无该日志 | 真机开机放置 30 分钟以上再敲命令，屏幕/`diag` 中 `nvme: unexpected tag` 应**最多一条**（含 `from=`），不再刷屏 |
+| shell 输入行被异步日志冲掉 | `[仅QEMU]` | 2026-11-28：内核终端改为「输入行上移 → 日志显示 → 输入行重画」；提示符/口令提示之前先进入行编辑态 | 真机在提示符处停留数分钟（驱动持续打日志）后：提示符与已输入文字仍在最底部；回车不会一次性冒出积压日志 |
+| USB HID `Configure Endpoint cc=17` | `[未测]` | 2026-11-28：补 Average TRB Length=1024、Max ESIT Payload、SuperSpeed Max Burst（Endpoint Companion） | 真机插键盘后应出现 `xhci: USB HID keyboard ready (... spd= mps= burst= ...)`，不再 `cc=17`；随后 `kbdtest` 能看到按键字节 |
+| `diag` 一次性诊断 | `[仅QEMU]` | 2026-11-28 新增；共用日志快照，分段过滤 | 真机一条 `diag` 能覆盖版本/卷表/网络/PCI 与 xhci/kbd/hub/usb/nvme/block/mount/net 日志，便于拍照 |
+| `kbdtest [秒数]` 原始按键回显 | `[仅QEMU]` | 2026-11-28 新增；轮询内核按键队列 | 真机运行 `kbdtest 30` 后按内外键盘的键，应打印 `key=0x.. dec=..`；无任何字节说明键没进内核队列 |
 
 ## 3. USB / 存储
 
@@ -58,7 +63,7 @@
 | --- | --- | --- |
 | USB 3.x 存储读写 + 持久化分区 | `[真机通过]` | 2026-11-08/09：thinkplus 256 GB、exFAT `PERSIST` 写入后宿主可读；仅验证该盘 |
 | 多 xHCI 控制器 | `[阻塞]` | ctrl#0 正常，ctrl#1 Enable Slot 超时（见第 1 节） |
-| USB HID 键盘（含 Ctrl 修饰键） | `[真机未通过]` | 2026-11-04 曾通过；2026-11-27 真机拔手机插键盘后无任何 HID 日志、按键无反应。已修 `SET_PROTOCOL` 的 wIndex（复合设备接口 0 未必是键盘）并给 xHCI 控制器加超时软恢复；待复测 |
+| USB HID 键盘（含 Ctrl 修饰键） | `[真机未通过]` | 2026-11-04 曾通过；2026-11-27 真机拔手机插键盘后无任何 HID 日志、按键无反应。已修 `SET_PROTOCOL` 的 wIndex（复合设备接口 0 未必是键盘）并给 xHCI 控制器加超时软恢复；2026-11-28 又补上端点上下文的 Average TRB Length / Max ESIT Payload / Max Burst（cc=17 的已知原因）；待复测 |
 | Hub 下游热插拔 / 抖动防抖 | `[仅QEMU]` | QEMU `usb-hub` + `usb-kbd`；真机只有过「抖动拖死输入」的故障复现，修复后未在同一个坏 Hub 上复测 |
 | 嵌套 Hub / SuperSpeed Hub | `[未实现]` | 只扫一层，日志 `nested-hub-ignored` |
 | UAS（USB Attached SCSI） | `[未实现]` | 只做 BOT |

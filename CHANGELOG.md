@@ -6,6 +6,45 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-11-28
+
+**真机修复：IPC 回环刷屏、shell 输入行被日志冲掉、USB 键盘 cc=17、一次性诊断。**
+
+### 修复
+
+- **`nvme: unexpected tag=0` 无限刷屏**（`block_srv.rs`、`ahci_srv.rs`、`xhci_srv.rs`、
+  `net_srv.rs`、`netstack_srv.rs`、`r8169_srv.rs`、`intel_nic.rs`）：根因是服务对
+  **未知 tag** 调 `sys_reply(0)`。若对端也是服务、又同样对未知 tag 回 0，就形成
+  `0 → 0 → 0 …` 的无限 ping-pong；`block_srv` 的这行日志因此被反复触发，并把 shell
+  输入行冲掉。现在所有服务的未知 tag 一律**丢弃、不回复**（`block_srv` 同一 tag 只
+  告警一次，并打印 `from=`）。合法请求的失败回复不受影响。
+- **shell 输入行整行消失 / 回车瞬间倾泻日志**（`kernel/src/video/mod.rs`）：
+  之前编辑期间把其它域的日志攒进 4 KiB 延迟缓冲，回车时一次性补显——用户看到的是
+  「输入框被冲掉」和「一按回车冒出一大坨日志」。现在改为成熟终端的做法：日志到来时
+  把**当前输入行原样上移**成历史，日志照常显示，再把输入行重画回屏幕底部。
+  **输入行再也不会被日志顶掉**，也不会积压。
+- **提示符与异步日志竞争**（`user/libmorion/src/console.rs` + `shell.rs`）：新增
+  `console::begin_line_edit()`，shell 在**打印提示符之前**进入行编辑态；`login:` /
+  `Password:` 等口令提示同样接入，口令输入期间也不会被驱动日志冲掉。
+- **USB HID `Configure Endpoint cc=17`（Parameter Error）**（`xhci_srv.rs`）：
+  cc=17 表示「输入上下文里有非法成员」，不是环地址错。补上此前漏写的字段：
+  - **Average TRB Length**（DWORD3 bits 15:0）= 1024（xHCI 规范对中断端点的建议值，
+    EDK2 亦按 0x1000 填）；
+  - **Max ESIT Payload**（DWORD3 bits 31:16）= `(MaxBurst+1) × MPS`；
+  - **Max Burst Size**（DWORD1 bits 15:8）取 Endpoint Companion 的 `bMaxBurst`
+    （SuperSpeed 设备必需；USB2 为 0）。
+  `USB HID keyboard ready` 一行补打 `spd=` / `mps=` / `burst=`，失败行补打
+  `burst=` / `esit=`，便于真机核对是哪一项不合法。
+
+### 新增
+
+- **`diag` 一次性诊断**（`shell.rs`）：一条命令打印版本、卷表/挂载、网络、PCI，并按
+  `xhci/kbd/hub/usb/nvme/block/mount/net` 分段过滤**开机以来**的日志。所有分段共用
+  同一个日志快照，后一段不会把前一段自己的输出读进来。真机测试不必再逐条敲命令。
+- **`kbdtest [秒数]`**（`shell.rs`）：轮询内核按键队列并回显原始字节（十六进制 +
+  十进制 + 可打印字符）。PS/2 与外接 USB 键盘最终都进这条队列，所以只要能打印出
+  字节就证明「驱动 → 内核键队列」是通的；一个字节都没有则问题在 HID 端点/报告解析。
+
 ## [Unreleased] — 2026-11-27
 
 **真机回归修复：mount 卷表、dhcp 误报、IRQ1 伪中断、USB 键盘接口号、终端大字号。**

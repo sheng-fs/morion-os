@@ -54,13 +54,13 @@ static PRINT_BYPASS: AtomicBool = AtomicBool::new(false);
 /// 就会把用户**半打完的命令**冲成 `dmesg -g profat32: ...` —— 回车后整行作废，
 /// 现象就是「还没写完就冒出一堆日志，再敲就乱了，回车也没反应」。
 ///
-/// 故编辑期间：编辑者（shell）自己的回显照常显示，其它域的日志先进 [`DEFER`] 暂存，
-/// 回车结束编辑时再一次性补到屏幕上。串口与 klog 不受影响，日志一条不丢。
+/// 故编辑期间采用成熟终端的做法：其它域来一行日志，就把**当前输入行先原样上移**成历史
+/// （于是它不会被冲掉），日志照常显示在下面，再把输入行重画回屏幕底部。编辑者自己的
+/// 回显仍直接追加。串口与 klog 本来就不受影响，日志一条不丢、也不再有「回车瞬间倾泻
+/// 一大坨延迟日志」的现象。
 static LINE_EDIT_OWNER: AtomicU64 = AtomicU64::new(u64::MAX);
-/// 编辑期间被暂存的输出上限（超出时丢最老的 1/4）。
-const DEFER_CAP: usize = 4096;
-static mut DEFER: [u8; DEFER_CAP] = [0; DEFER_CAP];
-static mut DEFER_LEN: usize = 0;
+/// 编辑期间**当前输入行**的临时副本（把输入行上移、打完日志再画回底部）。
+static mut EDIT_SAVE: [u8; LINE_BYTES] = [0; LINE_BYTES];
 
 const MARGIN: u32 = 16;
 /// 行高 (字符高 + 行间距)
@@ -776,67 +776,60 @@ fn editing_by_other() -> bool {
     owner != u64::MAX && owner != crate::scheduler::current_domain()
 }
 
-/// 把一段输出暂存到编辑期的延迟缓冲（超容量时丢最老 1/4，且切在 UTF-8 字符边界上）。
-fn defer_bytes(bytes: &[u8]) {
-    let base = core::ptr::addr_of_mut!(DEFER) as *mut u8;
+/// 编辑期间别的域的日志：把当前输入行上移成历史，打印日志，再把输入行画回底部。
+///
+/// 这样输入行**永远不会被日志冲掉**（用户最常报的「整个输入框消失」），也不会像
+/// 暂存方案那样在回车时一次性倾泻几 KB 延迟日志。
+///
+/// 调用方须已持有 `PRINT_LOCK` 且 `SCROLL_OFFSET == 0` 的判断由 `render_update` 兜底。
+fn print_above_input(s: &str) {
+    if s.is_empty() {
+        return;
+    }
     unsafe {
-        for &b in bytes {
-            if DEFER_LEN == DEFER_CAP {
-                let mut drop = DEFER_CAP / 4;
-                // 续字节形如 10xxxxxx: 往前挪到字符首字节，别把汉字劈成半个。
-                while drop < DEFER_CAP && (*base.add(drop) & 0xC0) == 0x80 {
-                    drop += 1;
-                }
-                let keep = DEFER_CAP - drop;
-                core::ptr::copy(base.add(drop), base, keep);
-                DEFER_LEN = keep;
-            }
-            *base.add(DEFER_LEN) = b;
-            DEFER_LEN += 1;
+        let saved_len = LINE_LEN;
+        let saved_cur = LINE_CURSOR;
+        // 1. 备份当前输入行（含提示符：提示符先于 readline 打印，也在这一行里）。
+        if saved_len > 0 {
+            core::ptr::copy_nonoverlapping(
+                LINE.as_ptr(),
+                core::ptr::addr_of_mut!(EDIT_SAVE) as *mut u8,
+                saved_len,
+            );
         }
+        let before = HISTORY_COUNT;
+        // 2. 输入行先上移（提交进历史），日志才有位置显示在它下面。
+        if saved_len > 0 {
+            commit_line();
+        }
+        // 3. 打印日志；没有以换行结尾时补一个，避免和恢复后的输入行粘在同一行。
+        append_text(s);
+        if LINE_LEN > 0 {
+            commit_line();
+        }
+        // 4. 把输入行原样画回屏幕底部（光标位置一并恢复）。
+        if saved_len > 0 {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::addr_of!(EDIT_SAVE) as *const u8,
+                LINE.as_mut_ptr(),
+                saved_len,
+            );
+        }
+        LINE_LEN = saved_len;
+        LINE_CURSOR = saved_cur;
+        render_update(before, 0);
     }
 }
 
 /// `SYS_CONSOLE_LINE_EDIT`：行编辑开始 / 结束（见 [`LINE_EDIT_OWNER`]）。
 ///
-/// 结束时把编辑期间暂存下来的日志一次性补到屏幕上（先补一个换行，免得接在命令后面）。
+/// 结束只清标志：编辑期间的日志已经实时显示（见 [`print_above_input`]），无需补显。
 pub fn set_line_edit(active: u64) {
     if active != 0 {
         LINE_EDIT_OWNER.store(crate::scheduler::current_domain(), Ordering::Relaxed);
         return;
     }
     LINE_EDIT_OWNER.store(u64::MAX, Ordering::Relaxed);
-    if is_taken_over() || !ready() {
-        unsafe { DEFER_LEN = 0 };
-        return;
-    }
-    let was_enabled = x86_64::instructions::interrupts::are_enabled();
-    x86_64::instructions::interrupts::disable();
-    let guard = PRINT_LOCK.lock();
-    unsafe {
-        if DEFER_LEN > 0 {
-            let before = HISTORY_COUNT;
-            let before_len = LINE_LEN;
-            if LINE_LEN > 0 {
-                append_text("\n"); // 当前行还有残留内容时先断行
-            }
-            let len = DEFER_LEN;
-            DEFER_LEN = 0;
-            let bytes = core::slice::from_raw_parts(core::ptr::addr_of!(DEFER) as *const u8, len);
-            if let Ok(s) = core::str::from_utf8(bytes) {
-                append_text(s);
-                // 暂存内容没以换行结尾时补一个，免得接上后面命令的输出。
-                if !s.ends_with('\n') {
-                    append_text("\n");
-                }
-            }
-            render_update(before, before_len);
-        }
-    }
-    drop(guard);
-    if was_enabled {
-        x86_64::instructions::interrupts::enable();
-    }
 }
 
 /// 打印字符串 (支持 '\n' 换行)。
@@ -878,9 +871,10 @@ pub fn print(s: &str) {
         return;
     }
 
-    // 有人正在敲命令: 别的域的输出先攒着, 别把用户那条半截命令冲掉 (串口/klog 已写好)。
+    // 有人正在敲命令: 别的域的输出要把输入行先上移再画回底部, 不能直接追加到同一行
+    // （否则用户的半截命令会被日志冲成乱码）。串口/klog 不受影响。
     if editing_by_other() {
-        defer_bytes(s.as_bytes());
+        print_above_input(s);
         drop(guard);
         if was_enabled {
             x86_64::instructions::interrupts::enable();

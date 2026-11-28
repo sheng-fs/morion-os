@@ -369,6 +369,8 @@ const COMMANDS: &[&str] = &[
     "dev.rescan",
     "dev.events",
     "dmesg",
+    "diag",
+    "kbdtest",
     "cd",
     "mkdir",
     "touch",
@@ -533,6 +535,9 @@ pub fn run() {
             }
         }
         let prompt = unsafe { core::str::from_utf8_unchecked(&prompt[..plen]) };
+        // 先进入行编辑态，再打印提示符：否则提示符与异步驱动日志竞争同一个「当前行」，
+        // 真机上会出现「提示符被日志顶掉、整行输入框消失」。
+        morion::console::begin_line_edit();
         print(prompt);
         syscall::flush();
 
@@ -603,6 +608,12 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             println("  dev.events     drain the hotplug event queue");
             println(
                 "  dmesg [-d ms] [-a] [-g pat] [path]  console log; slow per-line by default (-d ms = delay, -a = full speed, -g pat = only lines containing pat), path = write to file",
+            );
+            println(
+                "  diag           one-shot diagnostic: version/volumes/net/pci + filtered boot log",
+            );
+            println(
+                "  kbdtest [secs]  echo raw bytes from the kernel key queue (checks the keyboard)",
             );
             println("  cd [path]      change directory (default: /)");
             println("  mkdir <path>   create directory");
@@ -692,6 +703,8 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
         "dev.rescan" => shell_dev_rescan(),
         "dev.events" => shell_dev_events(),
         "dmesg" => shell_dmesg(st, arg),
+        "diag" => shell_diag(),
+        "kbdtest" => shell_kbdtest(arg),
         "cd" => shell_cd(st, if arg.is_empty() { "/" } else { arg }),
         "mkdir" => shell_mkdir(st, arg),
         "touch" => shell_touch(st, arg),
@@ -1368,9 +1381,7 @@ fn log_read_upto(off: &mut u64, end: u64, buf: &mut [u8]) -> usize {
 /// 故开头先做一次 `total` 快照，读到快照为止。
 fn shell_dmesg(st: &ShellState, arg: &str) {
     static mut BUF: [u8; 4096] = [0u8; 4096];
-    static mut LINE: [u8; 512] = [0u8; 512];
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
-    let line = unsafe { &mut *core::ptr::addr_of_mut!(LINE) };
     // 快照: 只读到这里为止（之后的字节都是本命令自己的输出）。
     let end = sys_log_total();
     if end == 0 {
@@ -1445,6 +1456,27 @@ fn shell_dmesg(st: &ShellState, arg: &str) {
     }
 
     // 行模式: 逐行输出, 支持 -g 过滤、-d 节流与 Ctrl+C 中止。
+    let (got, matched, _) = dmesg_emit(end, pattern, fast, delay_ms);
+    if pattern.is_some() {
+        print("dmesg: ");
+        print_u64(matched);
+        println(" lines matched");
+    } else {
+        print("dmesg: ");
+        print_u64(got);
+        println(" bytes");
+    }
+}
+
+/// 把日志 `[0, end)` 中匹配 `pattern` 的行打印出来。
+///
+/// 返回 `(读取字节数, 匹配行数, 是否被 Ctrl+C 中止)`。`end` 由调用方一次性快照，
+/// 于是 `diag` 连续打印多个过滤段时，后一段不会把前一段自己的输出也读进来。
+fn dmesg_emit(end: u64, pattern: Option<&str>, fast: bool, delay_ms: u64) -> (u64, u64, bool) {
+    static mut BUF: [u8; 4096] = [0u8; 4096];
+    static mut LINE: [u8; 512] = [0u8; 512];
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let line = unsafe { &mut *core::ptr::addr_of_mut!(LINE) };
     let mut off = 0u64;
     let mut got = 0u64;
     let mut matched = 0u64;
@@ -1473,7 +1505,7 @@ fn shell_dmesg(st: &ShellState, arg: &str) {
                 // 只在行边界检查按键: dmesg 是诊断命令, Ctrl+C 必须能中止长输出。
                 if let Some(0x03) = sys_key_try_read() {
                     println("^C");
-                    return;
+                    return (got, matched, true);
                 }
             } else if ll < line.len() {
                 line[ll] = b;
@@ -1492,15 +1524,82 @@ fn shell_dmesg(st: &ShellState, arg: &str) {
             matched += 1;
         }
     }
-    if pattern.is_some() {
-        print("dmesg: ");
-        print_u64(matched);
-        println(" lines matched");
-    } else {
-        print("dmesg: ");
-        print_u64(got);
-        println(" bytes");
+    (got, matched, false)
+}
+
+/// `diag` — 一次跑完常用诊断，省掉真机上来回敲十条命令的时间。
+///
+/// 先打印命令直接能拿到的状态（版本 / 卷表 / 网络 / PCI），再用**同一个日志快照**
+/// 按关键字分段过滤开机以来的日志。共用快照的好处：后一段不会把前一段刚打印的
+/// 输出当成日志再读一遍（否则 `diag` 会越跑越长）。
+fn shell_diag() {
+    let end = sys_log_total();
+    println("diag: ==== version ====");
+    shell_version();
+    println("diag: ==== volumes / mounts ====");
+    shell_mount("");
+    println("diag: ==== network ====");
+    shell_net();
+    println("diag: ==== pci ====");
+    shell_lspci();
+    if end > 0 {
+        // 关键字刻意用小写：不会匹配到本命令自己的大写标题，避免自我放大。
+        const SECTIONS: &[(&str, &str)] = &[
+            ("xhci", "USB (xhci)"),
+            ("kbd", "keyboard"),
+            ("hub", "USB hubs"),
+            ("usb", "USB devices"),
+            ("nvme", "NVMe"),
+            ("block", "block service"),
+            ("mount", "mount"),
+            ("net", "network"),
+        ];
+        for (pat, title) in SECTIONS {
+            print("diag: ---- ");
+            print(title);
+            println(" ----");
+            dmesg_emit(end, Some(pat), true, 0);
+        }
     }
+    println("diag: done; `kbdtest` checks the keyboard, `dmesg -a` dumps everything");
+}
+
+/// `kbdtest [seconds]` — 轮询内核按键队列，把收到的字节打出来。
+///
+/// PS/2 与外接 USB HID 键盘最终都进同一条内核按键队列，所以这里只要能看到字节，
+/// 就证明「驱动 → 内核键队列」是通的；反过来一个字节都没有，就说明问题在 HID
+/// 端点配置 / 报告解析这一层。默认观察 10 秒，Ctrl+C 提前结束。
+fn shell_kbdtest(arg: &str) {
+    let secs = parse_dec(arg).unwrap_or(10).clamp(1, 120);
+    print("kbdtest: press keys now (");
+    print_u64(secs);
+    println("s, Ctrl+C to stop)");
+    let mut count = 0u64;
+    let mut ticks = 0u64;
+    while ticks < secs * 100 {
+        if let Some(c) = sys_key_try_read() {
+            if c == 0x03 {
+                println("kbdtest: stopped");
+                return;
+            }
+            count += 1;
+            print("kbdtest: key=0x");
+            print_hex_pad(c as u64, 2);
+            print(" dec=");
+            print_u64(c as u64);
+            if (0x20..=0x7e).contains(&c) {
+                print(" '");
+                print(unsafe { core::str::from_utf8_unchecked(&[c]) });
+                print("'");
+            }
+            println("");
+        }
+        sys_sleep(10);
+        ticks += 1;
+    }
+    print("kbdtest: ");
+    print_u64(count);
+    println(" key(s) seen");
 }
 
 /// 判断 `needle` 是否出现在 `haystack` 里（空 pattern 恒匹配）。
@@ -2593,9 +2692,13 @@ fn apply_session(st: &mut ShellState, a: &Acct, push: bool) {
 /// 读一行不显示内容的口令 (只回显 `*`); 返回长度。Ctrl+C 返回 0。
 fn read_secret(buf: &mut [u8]) -> usize {
     let mut n = 0usize;
+    // 口令输入同样要进入行编辑态：否则驱动日志会把 "Password: " 这行冲掉，
+    // 用户看到的就是「输入框消失、还以为键盘没反应」。
+    morion::console::begin_line_edit();
     loop {
         let c = sys_key_read();
         if c == u64::MAX {
+            sys_console_line_edit(false);
             return n;
         }
         if c > 0xFF {
@@ -2606,6 +2709,7 @@ fn read_secret(buf: &mut [u8]) -> usize {
             b'\r' | b'\n' => {
                 print("\n");
                 flush();
+                sys_console_line_edit(false);
                 return n;
             }
             0x08 | 0x7F => {
@@ -2618,6 +2722,7 @@ fn read_secret(buf: &mut [u8]) -> usize {
             0x03 => {
                 print("^C\n");
                 flush();
+                sys_console_line_edit(false);
                 return 0;
             }
             b if (0x20..=0x7E).contains(&b) && n < buf.len() => {
@@ -2655,6 +2760,7 @@ fn shell_login(st: &mut ShellState, arg: &str) {
     }
     let mut namebuf = [0u8; ACCT_NAME_MAX];
     let name: &str = if arg.is_empty() {
+        morion::console::begin_line_edit();
         print("login: ");
         flush();
         let n = read_plain(&mut namebuf);
@@ -2677,6 +2783,7 @@ fn shell_login(st: &mut ShellState, arg: &str) {
     let mut pw = [0u8; SECRET_MAX];
     let mut tries = 0u32;
     while tries < AUTH_TRIES {
+        morion::console::begin_line_edit();
         print("Password: ");
         flush();
         let n = read_secret(&mut pw);
@@ -2727,6 +2834,7 @@ fn shell_passwd(st: &mut ShellState, arg: &str) {
         let mut ok = false;
         let mut tries = 0u32;
         while tries < AUTH_TRIES {
+            morion::console::begin_line_edit();
             print("Current password: ");
             flush();
             let n = read_secret(&mut pw);
@@ -2743,6 +2851,7 @@ fn shell_passwd(st: &mut ShellState, arg: &str) {
         }
     }
     let mut pw1 = [0u8; SECRET_MAX];
+    morion::console::begin_line_edit();
     print("New password: ");
     flush();
     let n1 = read_secret(&mut pw1);
@@ -2751,6 +2860,7 @@ fn shell_passwd(st: &mut ShellState, arg: &str) {
         return;
     }
     let mut pw2 = [0u8; SECRET_MAX];
+    morion::console::begin_line_edit();
     print("Retype new password: ");
     flush();
     let n2 = read_secret(&mut pw2);
@@ -2793,6 +2903,7 @@ fn shell_su(st: &mut ShellState, arg: &str) {
     let mut pw = [0u8; SECRET_MAX];
     let mut tries = 0u32;
     while tries < AUTH_TRIES {
+        morion::console::begin_line_edit();
         print("Password: ");
         flush();
         let n = read_secret(&mut pw);

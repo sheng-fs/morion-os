@@ -851,7 +851,7 @@ fn serve_net_ipc(nic: &mut Nic, grant: &DeviceGrant) {
             return; // 邮箱空
         }
         if msg.tag != NET_REQ_TAG {
-            let _ = sys_reply(0);
+            // 未知 tag 直接丢弃：回复 0 会与对端形成 0↔0 的无限回环。
             continue;
         }
         let req: NetReq =

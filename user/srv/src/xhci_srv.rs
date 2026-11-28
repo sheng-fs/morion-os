@@ -2238,6 +2238,11 @@ struct IfaceInfo {
     hid: Option<(u32, u16, u8)>,
     /// 这个 HID 是否声称 boot 子类/协议（1/1）。
     hid_boot: bool,
+    /// HID 中断端点的 Endpoint Companion `bMaxBurst`（仅 SuperSpeed 设备有，USB2 为 0）。
+    ///
+    /// SuperSpeed 端点上下文要求 Max Burst Size 与 Max ESIT Payload 与之匹配；漏填会
+    /// 让 Configure Endpoint 回 `cc=17 (parameter error)`。
+    hid_burst: u8,
     /// HID 接口号（`SET_PROTOCOL` 的 wIndex 必须是它，不能恒为 0）。
     ///
     /// 复合设备（键盘 + 鼠标 + 多媒体键共用一个接收器）里接口 0 常常不是键盘；
@@ -2292,6 +2297,7 @@ fn parse_config(buf_va: u64, total: u32) -> IfaceInfo {
     let mut cur_num = 0u8;
     let mut cur_alt = 0u8;
     let mut alt0 = true; // 当前接口是否 alt 0（描述符顺序：接口后紧跟它的端点）
+    let mut last_ep_hid = false; // 上一个端点描述符是否就是被选中的 HID 端点
     let mut off = 0u32;
     while off + 2 <= total {
         let len = rd8(buf_va + off as u64) as u32;
@@ -2300,6 +2306,8 @@ fn parse_config(buf_va: u64, total: u32) -> IfaceInfo {
             break;
         }
         let base = buf_va + off as u64;
+        let was_hid = last_ep_hid;
+        last_ep_hid = false;
         if off == 0 && dtype == 2 && len >= 9 {
             // Configuration descriptor：bConfigurationValue。
             info.config_value = rd8(base + 5);
@@ -2389,6 +2397,8 @@ fn parse_config(buf_va: u64, total: u32) -> IfaceInfo {
                             info.hid = Some((2 * num + 1, mps & 0x7FF, interval));
                             info.hid_boot = boot;
                             info.hid_iface = cur_num;
+                            info.hid_burst = 0; // 等紧随其后的 Endpoint Companion 覆盖
+                            last_ep_hid = true;
                         }
                     }
                     3 if addr & 0x80 != 0
@@ -2402,6 +2412,10 @@ fn parse_config(buf_va: u64, total: u32) -> IfaceInfo {
                     _ => {}
                 }
             }
+        } else if dtype == 0x30 && len >= 3 && was_hid {
+            // Endpoint Companion（SuperSpeed 才有）：bMaxBurst 决定端点上下文里的
+            // Max Burst Size 与 Max ESIT Payload，漏填会让 Configure Endpoint 回 cc=17。
+            info.hid_burst = rd8(base + 2) & 0x1F;
         }
         off += len;
     }
@@ -2446,7 +2460,22 @@ fn log_product_string(hc: &mut Xhci, s: &mut Slot, idx: u8) {
 }
 
 /// 配置 HID 的 Interrupt IN 端点（EP Type = 7）。
-fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8) -> bool {
+///
+/// # 为什么每个字段都必须写全
+///
+/// Configure Endpoint 回 `cc=17 (Parameter Error)` 的含义是「输入上下文里有非法成员」
+/// （OSDev 上 BenLunt 的解释，也是 xHCI 1.0 §4.6.6 对 17 的定义）。只写 MPS/EP Type/CErr
+/// 是不够的：
+///
+/// - **Average TRB Length**（DWORD4 bits 15:0）必须非零。xHCI 1.0 §6.2.3 给出的参考值：
+///   Control 8B、Interrupt 1KB、Bulk/Isoch 3KB。EDK2 的 `XhcInitializeEndpointContext64`
+///   也是这么填的（0x1000）。
+/// - **Max ESIT Payload**（DWORD4 bits 31:16 为低半部）对周期端点应填
+///   `(MaxBurst+1)*MPS`；EDK2 至少会填一个 MPS，漏填在部分控制器上同样被判参数错误。
+///   注意 DWORD2/DWORD3 是 **64 位 Dequeue Pointer**，这两个字段在 DWORD4（偏移 16）。
+/// - **Max Burst Size**（DWORD1 bits 15:8）在 SuperSpeed 上必须取端点伴随描述符的
+///   `bMaxBurst`（USB2 设备恒为 0）。
+fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8, burst: u8) -> bool {
     let (_, ep_base) = clear_input(hc);
     wr32(hc.input_va + 4, 1 | (1 << dci));
     // Slot 上下文原样回填（Device Address 不能丢），只改 Context Entries。
@@ -2454,8 +2483,16 @@ fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8) 
     let ep = input_ep_ctx(hc, ep_base, dci);
     // EP 上下文 DWORD0：Interval 在 bits 23:16。
     wr32(ep, (interval as u32) << 16);
-    // DWORD1：MPS | EP Type=7(Interrupt IN) | CErr=3。
-    wr32(ep + 4, ((mps as u32) << 16) | (7 << 3) | (3 << 1));
+    // DWORD1：MPS(bits 31:16) | MaxBurst(bits 15:8) | EP Type=7(Interrupt IN) | CErr=3。
+    wr32(
+        ep + 4,
+        ((mps as u32) << 16) | ((burst as u32) << 8) | (7 << 3) | (3 << 1),
+    );
+    // DWORD4（偏移 16，**不是 12**：DWORD2/3 是 64 位 Dequeue Pointer）：
+    //   Max ESIT Payload Lo(bits 31:16) | Average TRB Length(bits 15:0)。
+    // 周期端点按 (MaxBurst+1)*MPS 给 ESIT；Average TRB Length 取规范建议的 1 KB。
+    let esit = ((burst as u32 + 1).saturating_mul(mps as u32)).min(0xFFFF);
+    wr32(ep + 16, (esit << 16) | 1024);
     wr64(ep + 8, s.bulkin.pa | 1);
     // 传输入口用 `s.bulkin_dci` 敲门铃/匹配事件；不记下来就会敲到 DCI 0。
     s.bulkin_dci = dci;
@@ -2478,6 +2515,10 @@ fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8) 
                 print_u64(dci as u64);
                 print(" mps=");
                 print_u64(mps as u64);
+                print(" burst=");
+                print_u64(burst as u64);
+                print(" esit=");
+                print_u64(esit as u64);
                 print(" interval=");
                 print_u64(interval as u64);
                 print(" slot=");
@@ -2485,8 +2526,8 @@ fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8) 
                 print(" ring=0x");
                 print_hex(*ring);
                 println("");
-                // cc=17 = Invalid TR Dequeue Pointer：换一条环再试一次（HID 用不到
-                // Bulk OUT 环，正好可以当备用环）。
+                // cc=17 = 输入上下文成员非法（不是"环地址错"）：换一条环无济于事，
+                // 但保留一次重试用于排除偶发的旧环残留。
                 if cc != 17 || i == 1 {
                     return false;
                 }
@@ -4461,7 +4502,7 @@ fn config_keyboard(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opt
         probe_line(idx, d.vid, d.pid, "hid-setcfg-fail");
         return None;
     }
-    if !configure_hid(hc, s, dci, mps, interval) {
+    if !configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst) {
         println("xhci: kbd Configure Endpoint FAILED");
         probe_line(idx, d.vid, d.pid, "hid-cfgep-fail");
         return None;
@@ -4479,6 +4520,12 @@ fn config_keyboard(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opt
     print_u64(d.iface.hid_iface as u64);
     print(", boot=");
     print_u64(u64::from(d.iface.hid_boot));
+    print(", spd=");
+    print_u64(d.speed as u64);
+    print(", mps=");
+    print_u64(mps as u64);
+    print(", burst=");
+    print_u64(d.iface.hid_burst as u64);
     print(", slot=");
     print_u64(s.slot as u64);
     print(", dci=");
@@ -4758,7 +4805,7 @@ pub fn run() {
             continue;
         }
         if msg.tag != BLOCK_REQ_TAG {
-            sys_reply(0);
+            // 未知 tag 直接丢弃：回复 0 会与对端形成 0↔0 的无限回环。
             continue;
         }
         let req: BlockReq =

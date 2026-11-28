@@ -307,6 +307,8 @@ const BLK_REQ_STATS_EVERY: u64 = 4096;
 ///
 /// 重启循环里同一个卷号会被反复请求, 只打第一条即可 —— 真机上日志刷屏比缺这一行更糟。
 static mut WARNED_MISSING_VOL: u64 = u64::MAX;
+/// 已经警告过的「非 BLOCK_REQ_TAG」消息 tag（只打一次，避免和误发方形成日志风暴）。
+static mut WARNED_BAD_TAG: u64 = u64::MAX;
 
 /// 记一条块请求并在整点打印 (证据行)。`vol` = 卷号, `lba` = 卷内起始扇区。
 fn blk_req_tick(is_read: bool, vol: usize, lba: u64, sectors: u64) {
@@ -1510,10 +1512,19 @@ fn nvme_main() {
         sys_recv_msg(&mut msg as *mut Message as *mut u8);
 
         if msg.tag != BLOCK_REQ_TAG {
-            print("nvme: unexpected tag=");
-            print_u64(msg.tag);
-            println("");
-            sys_reply(0);
+            // ⚠️ **绝不回复未知 tag**：对端若也是服务、又对未知 tag 回 0，就会形成
+            // 「block 回 0 → 对端回 0 → block 回 0 …」的无限 ping-pong（真机表现为
+            // `nvme: unexpected tag=0` 刷屏，并把 shell 输入行冲掉）。直接丢弃。
+            unsafe {
+                if WARNED_BAD_TAG != msg.tag {
+                    WARNED_BAD_TAG = msg.tag;
+                    print("nvme: unexpected tag=");
+                    print_u64(msg.tag);
+                    print(" from=");
+                    print_u64(msg.from);
+                    println(" (dropped, no reply)");
+                }
+            }
             continue;
         }
         let req: BlockReq =
@@ -3701,7 +3712,7 @@ fn ide_block_main() {
         sys_recv_msg(&mut msg as *mut Message as *mut u8);
 
         if msg.tag != BLOCK_REQ_TAG {
-            sys_reply(0);
+            // 同 NVMe 主循环：未知 tag 只丢弃，不回复（避免 0↔0 无限回环）。
             continue;
         }
 
