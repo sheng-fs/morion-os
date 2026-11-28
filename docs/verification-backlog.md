@@ -31,6 +31,21 @@
 > 2026-11-27：该盘已由用户确认备份，并整盘格式化为 **exFAT / 标签 `MORIONUSB` / 128 KiB 簇 / 无分区表**（`fsck.exfat -n` = clean，1 目录 0 文件），作为后续挂载测试盘。
 > 注意：它同时是 ctrl#1 枚举失败的样本盘 —— **枚举问题不修，Morion 里仍看不到它**。挂载验证以只读为主。
 
+## 1.5 下一次真机测试清单（2026-11-28 镜像，按顺序一次做完）
+
+> 目标：一条命令拍全现场，避免“敲一条、拍一张、回来再问”。每步的判据都是**屏幕可见输出**。
+
+| # | 操作 | 通过判据 | 失败时要拍的行 |
+| --- | --- | --- | --- |
+| 1 | `version` | 出现 `(build <本次短哈希>)`，不是旧镜像 | 整行 |
+| 2 | 在提示符处**什么都不按，等 2–3 分钟** | 提示符/已输入文字始终在最底部；日志只在它上面滚动；**不再出现“提示符一行一行重复”** | 屏幕整体 |
+| 3 | `report` | 一次打印 版本 / 卷表 / df / 设备 / PCI + 分段日志，并把整段日志写到 ESP 的 `/diag.log`；把 U 盘插回电脑挂载 ESP 即可直接读文件 | `/diag.log`（若写失败会打印 `dmesg: cannot create`） |
+| 4 | `kbdtest 30`，先按**自带键盘**再按**底部外接键盘** | 每次按键出现 `kbdtest: key=0x.. dec=..`；两个键盘都应出字节 | 无字节时拍 `diag` 的 `xhci: USB HID keyboard ready (...)` 或 `cc=17` 行 |
+| 5 | 插上 1 TB U 盘，等 5 s，再 `dmesg -t 40` | 出现 `block: usb disk attached` / `usb volume attached`；`mount`/`drives` 能看到卷 | `xhci: hub ...`、`hub descriptor`、`probe ... result=` |
+| 6 | `mount`、`drives`、`ls C:` / `cd C:` | 卷表有真实 `id/kind/sectors`；盘符能跟随挂载点 | 卷表 |
+| 7 | `net`（若插手机共享） | 有 MAC/IPv4/网关；再 `dhcp` 后租约仍在 | `net`、`diag` 的 network 段 |
+| 8 | `dmesg -g "unexpected tag"` | **最多一条**（带 `from=` 与 `dropped, no reply`），不再刷屏 | 该行 |
+
 ## 2. 本轮改动（2026-11-23 之后）待真机复测
 
 这些是最近修完、但只在 QEMU 或代码层面验证过的项，优先级最高。
@@ -52,10 +67,11 @@
 | SAFE 构建终屏 | `[仅QEMU]` | QEMU screendump | 真机 SAFE 镜像：只暴露启动盘链上的块控制器，文字控制台可用 |
 | `input_srv` 骨架（域 29） | `[仅QEMU]` | INJECT / POLL / SET_FOCUS 自测；shell 打印 `input_srv: focus wired` | 真机确认服务启动、shell 不阻塞；接真实键盘事件是下一步，不算本轮缺口 |
 | IPC 未知 tag 回环刷屏（`nvme: unexpected tag=0`） | `[仅QEMU]` | 2026-11-28：block/ahci/xhci/net/netstack/r8169/intel_nic 对未知 tag 一律丢弃不回复；QEMU 回归无该日志 | 真机开机放置 30 分钟以上再敲命令，屏幕/`diag` 中 `nvme: unexpected tag` 应**最多一条**（含 `from=`），不再刷屏 |
-| shell 输入行被异步日志冲掉 | `[仅QEMU]` | 2026-11-28：内核终端改为「输入行上移 → 日志显示 → 输入行重画」；提示符/口令提示之前先进入行编辑态 | 真机在提示符处停留数分钟（驱动持续打日志）后：提示符与已输入文字仍在最底部；回车不会一次性冒出积压日志 |
+| shell 输入行被异步日志冲掉 / 提示符反复重画（“跳舞”） | `[仅QEMU]` | 2026-11-28：内核终端改为「日志覆盖当前提示符行、输入行整体下移重画」，**不再把提示符提交进历史**；提示符/口令提示之前先进入行编辑态 | 真机在提示符处停留数分钟（驱动持续打日志）：提示符始终只有底部一行，不重复、不被冲掉；回车不会一次性冒出积压日志 |
 | USB HID `Configure Endpoint cc=17` | `[未测]` | 2026-11-28：补 Average TRB Length=1024、Max ESIT Payload、SuperSpeed Max Burst（Endpoint Companion） | 真机插键盘后应出现 `xhci: USB HID keyboard ready (... spd= mps= burst= ...)`，不再 `cc=17`；随后 `kbdtest` 能看到按键字节 |
 | `diag` 一次性诊断 | `[仅QEMU]` | 2026-11-28 新增；共用日志快照，分段过滤 | 真机一条 `diag` 能覆盖版本/卷表/网络/PCI 与 xhci/kbd/hub/usb/nvme/block/mount/net 日志，便于拍照 |
 | `kbdtest [秒数]` 原始按键回显 | `[仅QEMU]` | 2026-11-28 新增；轮询内核按键队列 | 真机运行 `kbdtest 30` 后按内外键盘的键，应打印 `key=0x.. dec=..`；无任何字节说明键没进内核队列 |
+| `dmesg -t [N]` 只看最后 N 行 | `[仅QEMU]` | 2026-11-28 新增；两遍扫描 + 行起点环形缓冲 | 真机 `dmesg -t 40` 只打印最近 40 行，末尾有 `dmesg: tail 40 lines (...)` |
 
 ## 3. USB / 存储
 

@@ -781,7 +781,9 @@ fn editing_by_other() -> bool {
 /// 这样输入行**永远不会被日志冲掉**（用户最常报的「整个输入框消失」），也不会像
 /// 暂存方案那样在回车时一次性倾泻几 KB 延迟日志。
 ///
-/// 调用方须已持有 `PRINT_LOCK` 且 `SCROLL_OFFSET == 0` 的判断由 `render_update` 兜底。
+/// ⚠️ **绝不能把输入行提交进历史**：提示符每次都会被重新打印，若提交就会变成
+/// 「一行日志 + 一行提示符」交替刷屏（真机上看起来就是输入框在反复跳舞）。
+/// 正确做法是直接丢弃屏幕上的输入行（先备份）、让日志覆盖它，再在下面重画。
 fn print_above_input(s: &str) {
     if s.is_empty() {
         return;
@@ -789,35 +791,41 @@ fn print_above_input(s: &str) {
     unsafe {
         let saved_len = LINE_LEN;
         let saved_cur = LINE_CURSOR;
+        // 还没有提示符/输入（编辑刚开始）时按普通输出处理即可。
+        if saved_len == 0 {
+            let before = HISTORY_COUNT;
+            append_text(s);
+            render_update(before, 0);
+            return;
+        }
         // 1. 备份当前输入行（含提示符：提示符先于 readline 打印，也在这一行里）。
-        if saved_len > 0 {
-            core::ptr::copy_nonoverlapping(
-                LINE.as_ptr(),
-                core::ptr::addr_of_mut!(EDIT_SAVE) as *mut u8,
-                saved_len,
-            );
-        }
-        let before = HISTORY_COUNT;
-        // 2. 输入行先上移（提交进历史），日志才有位置显示在它下面。
-        if saved_len > 0 {
-            commit_line();
-        }
-        // 3. 打印日志；没有以换行结尾时补一个，避免和恢复后的输入行粘在同一行。
+        core::ptr::copy_nonoverlapping(
+            LINE.as_ptr(),
+            core::ptr::addr_of_mut!(EDIT_SAVE) as *mut u8,
+            saved_len,
+        );
+        // 2. **直接丢弃**屏幕上的输入行（不提交）：日志接着从这一行开始写，
+        //    原来那行提示符被覆盖，不会在历史里留下副本。
+        LINE_LEN = 0;
+        LINE_CURSOR = 0;
         append_text(s);
+        // 3. 半行日志也独立成行，避免和恢复后的输入行粘在一起。
         if LINE_LEN > 0 {
             commit_line();
         }
         // 4. 把输入行原样画回屏幕底部（光标位置一并恢复）。
-        if saved_len > 0 {
-            core::ptr::copy_nonoverlapping(
-                core::ptr::addr_of!(EDIT_SAVE) as *const u8,
-                LINE.as_mut_ptr(),
-                saved_len,
-            );
-        }
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!(EDIT_SAVE) as *const u8,
+            LINE.as_mut_ptr(),
+            saved_len,
+        );
         LINE_LEN = saved_len;
         LINE_CURSOR = saved_cur;
-        render_update(before, 0);
+        // 整屏重绘一次：被日志覆盖的那一行（原来的提示符）必须按新内容重画。
+        // 回看历史时保持视口不动（不回到底部）。
+        if SCROLL_OFFSET == 0 {
+            redraw();
+        }
     }
 }
 

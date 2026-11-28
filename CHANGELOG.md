@@ -18,21 +18,23 @@
   `0 → 0 → 0 …` 的无限 ping-pong；`block_srv` 的这行日志因此被反复触发，并把 shell
   输入行冲掉。现在所有服务的未知 tag 一律**丢弃、不回复**（`block_srv` 同一 tag 只
   告警一次，并打印 `from=`）。合法请求的失败回复不受影响。
-- **shell 输入行整行消失 / 回车瞬间倾泻日志**（`kernel/src/video/mod.rs`）：
-  之前编辑期间把其它域的日志攒进 4 KiB 延迟缓冲，回车时一次性补显——用户看到的是
-  「输入框被冲掉」和「一按回车冒出一大坨日志」。现在改为成熟终端的做法：日志到来时
-  把**当前输入行原样上移**成历史，日志照常显示，再把输入行重画回屏幕底部。
-  **输入行再也不会被日志顶掉**，也不会积压。
+- **shell 输入行整行消失 / 回车瞬间倾泻日志 / 提示符“反复跳舞”**
+  （`kernel/src/video/mod.rs`）：先前的“延迟到回车再补显”会让输入框被冲掉并一次性
+  倾泻；改成“把输入行提交进历史再重画”后，每来一行异步日志就多出一行提示符，真机上
+  看着像输入框在跳舞。最终做法：日志到来时**直接覆盖当前提示符行**（先备份输入行、
+  不写入历史），日志照常显示，再把输入行整体下移一行重画。提示符永不重复、输入行
+  永不被冲掉、也不会积压日志。
 - **提示符与异步日志竞争**（`user/libmorion/src/console.rs` + `shell.rs`）：新增
   `console::begin_line_edit()`，shell 在**打印提示符之前**进入行编辑态；`login:` /
   `Password:` 等口令提示同样接入，口令输入期间也不会被驱动日志冲掉。
 - **USB HID `Configure Endpoint cc=17`（Parameter Error）**（`xhci_srv.rs`）：
   cc=17 表示「输入上下文里有非法成员」，不是环地址错。补上此前漏写的字段：
-  - **Average TRB Length**（DWORD3 bits 15:0）= 1024（xHCI 规范对中断端点的建议值，
-    EDK2 亦按 0x1000 填）；
-  - **Max ESIT Payload**（DWORD3 bits 31:16）= `(MaxBurst+1) × MPS`；
+  - **Average TRB Length**（DWORD4 偏移 16 的 bits 15:0）= 1024（xHCI 规范对中断端点的
+    建议值，EDK2 亦按 0x1000 填）；
+  - **Max ESIT Payload**（DWORD4 的 bits 31:16）= `(MaxBurst+1) × MPS`；
   - **Max Burst Size**（DWORD1 bits 15:8）取 Endpoint Companion 的 `bMaxBurst`
     （SuperSpeed 设备必需；USB2 为 0）。
+  注意 DWORD2/DWORD3 是 64 位 Dequeue Pointer，这两个字段在 **DWORD4（偏移 16）**。
   `USB HID keyboard ready` 一行补打 `spd=` / `mps=` / `burst=`，失败行补打
   `burst=` / `esit=`，便于真机核对是哪一项不合法。
 
@@ -44,6 +46,10 @@
 - **`kbdtest [秒数]`**（`shell.rs`）：轮询内核按键队列并回显原始字节（十六进制 +
   十进制 + 可打印字符）。PS/2 与外接 USB 键盘最终都进这条队列，所以只要能打印出
   字节就证明「驱动 → 内核键队列」是通的；一个字节都没有则问题在 HID 端点/报告解析。
+- **`dmesg -t [N]`**（`shell.rs`）：只看最后 N 行（默认 30，上限 80），两遍扫描、
+  不占大缓冲。排查“刚刚发生了什么”比 `dmesg -a` 快得多。
+- **`diag` 扩充**：在版本/卷表/网络/PCI 之外再加 `df` 与 `dev.list`，仍是共用同一
+  个日志快照，一条命令即可拍全测试现场。
 
 ## [Unreleased] — 2026-11-27
 

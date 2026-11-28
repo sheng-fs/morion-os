@@ -370,6 +370,7 @@ const COMMANDS: &[&str] = &[
     "dev.events",
     "dmesg",
     "diag",
+    "report",
     "kbdtest",
     "cd",
     "mkdir",
@@ -607,11 +608,12 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             println("  dev.rescan     re-enumerate devices and queue Added events");
             println("  dev.events     drain the hotplug event queue");
             println(
-                "  dmesg [-d ms] [-a] [-g pat] [path]  console log; slow per-line by default (-d ms = delay, -a = full speed, -g pat = only lines containing pat), path = write to file",
+                "  dmesg [-d ms] [-a] [-g pat] [-t [n]] [path]  console log; -t = last n lines (default 30, fastest), -g pat = filter, -a = full speed, path = write to file",
             );
             println(
-                "  diag           one-shot diagnostic: version/volumes/net/pci + filtered boot log",
+                "  diag           one-shot diagnostic: version/volumes/net/df/dev/pci + filtered boot log",
             );
+            println("  report         run diag, then export the full log to /diag.log (readable from the FAT32 ESP)");
             println(
                 "  kbdtest [secs]  echo raw bytes from the kernel key queue (checks the keyboard)",
             );
@@ -704,6 +706,12 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
         "dev.events" => shell_dev_events(),
         "dmesg" => shell_dmesg(st, arg),
         "diag" => shell_diag(),
+        // `report` = 先跑 diag，再把**整段日志（含 diag 自己的输出）**导出到 FAT32 根目录。
+        // 真机上把 U 盘插回电脑、挂载 ESP 就能直接读 /diag.log，比拍照快得多。
+        "report" => {
+            shell_diag();
+            shell_dmesg(st, "/diag.log");
+        }
         "kbdtest" => shell_kbdtest(arg),
         "cd" => shell_cd(st, if arg.is_empty() { "/" } else { arg }),
         "mkdir" => shell_mkdir(st, arg),
@@ -764,16 +772,28 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
 
 /// 逐字节打印（仅可打印 ASCII 与换行；其余跳过），避免对非 UTF-8 数据用 `from_utf8_unchecked`。
 fn print_bytes(b: &[u8]) {
-    let mut i = 0;
+    // 日志是 UTF-8（内核 capture 的就是 `&str`）。按合法前缀整段打印，
+    // 只有快照边界截断的半个字符才逐字节跳过 —— 不能像以前那样只认 ASCII，
+    // 否则 `dmesg`/`diag` 会把所有中文行（如 `exec: 我是…`）吞掉。
+    let mut i = 0usize;
     while i < b.len() {
-        let c = b[i];
-        if c == b'\n' || c == b'\r' || (0x20..0x7f).contains(&c) {
-            let one = [c];
-            unsafe {
-                print(core::str::from_utf8_unchecked(&one));
+        match core::str::from_utf8(&b[i..]) {
+            Ok(s) => {
+                print(s);
+                return;
+            }
+            Err(e) => {
+                let ok = e.valid_up_to();
+                if ok > 0 {
+                    let s = unsafe { core::str::from_utf8_unchecked(&b[i..i + ok]) };
+                    print(s);
+                    i += ok;
+                }
+                if i < b.len() {
+                    i += 1; // 跳过截断/非法字节
+                }
             }
         }
-        i += 1;
     }
 }
 
@@ -1389,10 +1409,12 @@ fn shell_dmesg(st: &ShellState, arg: &str) {
         return;
     }
 
-    // 选项解析: `-a` 全速、`-d <ms>` 行间延迟、`-g <pat>` 过滤; 其余位置参数是导出路径。
+    // 选项解析: `-a` 全速、`-d <ms>` 行间延迟、`-g <pat>` 过滤、`-t [N]` 只看最后 N 行;
+    // 其余位置参数是导出路径。
     let mut fast = false;
     let mut delay_ms = 5u64;
     let mut pattern: Option<&str> = None;
+    let mut tail: Option<usize> = None;
     let mut path_arg: Option<&str> = None;
     let mut it = arg.split_whitespace();
     while let Some(tok) = it.next() {
@@ -1412,6 +1434,16 @@ fn shell_dmesg(st: &ShellState, arg: &str) {
                     return;
                 }
             },
+            "-t" | "--tail" => {
+                // 可选的行数：下一 token 是数字才消费它（否则保持默认 30 行）。
+                let mut n = 30usize;
+                let mut look = it.clone();
+                if let Some(v) = look.next().and_then(parse_dec) {
+                    n = v as usize;
+                    it = look;
+                }
+                tail = Some(n);
+            }
             _ => path_arg = Some(tok),
         }
     }
@@ -1452,6 +1484,17 @@ fn shell_dmesg(st: &ShellState, arg: &str) {
         print_u64(woff);
         print(" bytes to ");
         println(path);
+        return;
+    }
+
+    // `-t`：只打最后 N 行（真机排查“刚刚发生了什么”的最快方式）。
+    if let Some(n) = tail {
+        let got = dmesg_tail(end, n);
+        print("dmesg: tail ");
+        print_u64(n as u64);
+        print(" lines (");
+        print_u64(got);
+        println(" bytes)");
         return;
     }
 
@@ -1527,6 +1570,61 @@ fn dmesg_emit(end: u64, pattern: Option<&str>, fast: bool, delay_ms: u64) -> (u6
     (got, matched, false)
 }
 
+/// 打印日志 `[0, end)` 的**最后 `n` 行**（`dmesg -t [N]`）。
+///
+/// 两遍扫描：第一遍只记录每行起点（环形保留最后 N 个），第二遍从最老那条开始打印。
+/// 比 `dmesg -a` 快得多，也不会让整段日志把屏幕刷掉 —— 真机排查“刚刚发生了什么”用它。
+fn dmesg_tail(end: u64, n: usize) -> u64 {
+    const MAX_TAIL: usize = 80;
+    static mut BUF: [u8; 4096] = [0u8; 4096];
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let n = n.clamp(1, MAX_TAIL);
+    let oldest = sys_log_oldest();
+    let mut ring = [0u64; MAX_TAIL];
+    let mut head = 0usize;
+    let mut total = 0usize;
+    let mut line_start = oldest;
+    let mut off = oldest;
+    loop {
+        let got = log_read_upto(&mut off, end, buf);
+        if got == 0 {
+            break;
+        }
+        let base = off - got as u64;
+        let mut i = 0usize;
+        while i < got {
+            if buf[i] == b'\n' {
+                ring[head] = line_start;
+                head = (head + 1) % MAX_TAIL;
+                total += 1;
+                line_start = base + i as u64 + 1;
+            }
+            i += 1;
+        }
+    }
+    let start = if total < n {
+        oldest
+    } else {
+        ring[(head + MAX_TAIL - n) % MAX_TAIL]
+    };
+    let mut off = start;
+    let mut last = b'\n';
+    let mut printed = 0u64;
+    loop {
+        let got = log_read_upto(&mut off, end, buf);
+        if got == 0 {
+            break;
+        }
+        print_bytes(&buf[..got]);
+        last = buf[got - 1];
+        printed += got as u64;
+    }
+    if printed > 0 && last != b'\n' {
+        println("");
+    }
+    printed
+}
+
 /// `diag` — 一次跑完常用诊断，省掉真机上来回敲十条命令的时间。
 ///
 /// 先打印命令直接能拿到的状态（版本 / 卷表 / 网络 / PCI），再用**同一个日志快照**
@@ -1540,6 +1638,10 @@ fn shell_diag() {
     shell_mount("");
     println("diag: ==== network ====");
     shell_net();
+    println("diag: ==== disks (df) ====");
+    shell_df("");
+    println("diag: ==== device manager ====");
+    shell_dev_list();
     println("diag: ==== pci ====");
     shell_lspci();
     if end > 0 {
@@ -1561,7 +1663,7 @@ fn shell_diag() {
             dmesg_emit(end, Some(pat), true, 0);
         }
     }
-    println("diag: done; `kbdtest` checks the keyboard, `dmesg -a` dumps everything");
+    println("diag: done; `kbdtest` checks the keyboard, `dmesg -t 50` shows the latest 50 lines");
 }
 
 /// `kbdtest [seconds]` — 轮询内核按键队列，把收到的字节打出来。
