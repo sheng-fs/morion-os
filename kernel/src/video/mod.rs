@@ -59,6 +59,9 @@ static PRINT_BYPASS: AtomicBool = AtomicBool::new(false);
 /// 回显仍直接追加。串口与 klog 本来就不受影响，日志一条不丢、也不再有「回车瞬间倾泻
 /// 一大坨延迟日志」的现象。
 static LINE_EDIT_OWNER: AtomicU64 = AtomicU64::new(u64::MAX);
+/// 最近一次进入行编辑的域（终端前端 / shell）。它自己的输出必须始终可见，
+/// 所以 [`print`] 发现视口停在历史里时会先替它回到底部。
+static CONSOLE_USER: AtomicU64 = AtomicU64::new(u64::MAX);
 /// 编辑期间**当前输入行**的临时副本（把输入行上移、打完日志再画回底部）。
 static mut EDIT_SAVE: [u8; LINE_BYTES] = [0; LINE_BYTES];
 
@@ -834,7 +837,9 @@ fn print_above_input(s: &str) {
 /// 结束只清标志：编辑期间的日志已经实时显示（见 [`print_above_input`]），无需补显。
 pub fn set_line_edit(active: u64) {
     if active != 0 {
-        LINE_EDIT_OWNER.store(crate::scheduler::current_domain(), Ordering::Relaxed);
+        let dom = crate::scheduler::current_domain();
+        LINE_EDIT_OWNER.store(dom, Ordering::Relaxed);
+        CONSOLE_USER.store(dom, Ordering::Relaxed);
         return;
     }
     LINE_EDIT_OWNER.store(u64::MAX, Ordering::Relaxed);
@@ -877,6 +882,20 @@ pub fn print(s: &str) {
             x86_64::instructions::interrupts::enable();
         }
         return;
+    }
+
+    // 终端前端（shell）自己的输出必须始终可见：若之前翻到了历史，先回到底部。
+    // 这是「命令明明执行了、屏幕上却没输出」的兜底 —— 无论如何都不能让输出落进
+    // 不可见的历史视口里。
+    //
+    // 注意：`current_domain()` 在调度器初始化前调用会 panic，所以必须先用
+    // `CONSOLE_USER != u64::MAX`（早期启动恒为 MAX）短路，不能无条件求值。
+    let console_user = CONSOLE_USER.load(Ordering::Relaxed);
+    if console_user != u64::MAX
+        && unsafe { SCROLL_OFFSET } != 0
+        && console_user == crate::scheduler::current_domain()
+    {
+        scroll_to_bottom();
     }
 
     // 有人正在敲命令: 别的域的输出要把输入行先上移再画回底部, 不能直接追加到同一行

@@ -28,7 +28,10 @@
 //! 键盘目前只产 **ASCII** (`kbd_srv` 的 scancode 映射表里没有非 ASCII), 故退格恒为 1 列。
 //! 将来若接入非 ASCII 输入, 这里要按字形的**显示列数**重复发 `\b` (列数只有服务端字库知道)。
 
-use crate::syscall::{flush, print, sys_console_line_edit, sys_key_read};
+use crate::syscall::{flush, print, sys_clear, sys_console_line_edit, sys_key_read};
+
+/// Ctrl+L：清屏并重画提示符 + 当前输入（屏幕状态异常时的通用恢复键）。
+const CLEAR_SCREEN: u8 = 0x0C;
 
 /// 退格键 (BS)。
 const BS: u8 = 0x08;
@@ -129,6 +132,19 @@ pub fn readline(buf: &mut [u8], prompt: &str, commands: &[&str]) -> u64 {
                 flush();
                 sys_console_line_edit(false);
                 return 0;
+            }
+            CLEAR_SCREEN => {
+                // 清屏 + 复位内核终端的滚动/当前行状态，然后原样重画提示符与已输入内容。
+                // 用户遇到「屏幕不动了 / 提示符不见了」时按 Ctrl+L 即可恢复。
+                sys_clear();
+                print(prompt);
+                if let Ok(s) = core::str::from_utf8(&buf[..len]) {
+                    print(s);
+                }
+                for _ in cur..len {
+                    print("\x02");
+                }
+                flush();
             }
             TAB => {
                 complete(buf, &mut len, &mut cur, prompt, commands);

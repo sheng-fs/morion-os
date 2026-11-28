@@ -38,7 +38,8 @@
 | # | 操作 | 通过判据 | 失败时要拍的行 |
 | --- | --- | --- | --- |
 | 1 | `version` | 出现 `(build <本次短哈希>)`，不是旧镜像 | 整行 |
-| 2 | 在提示符处**什么都不按，等 2–3 分钟** | 提示符/已输入文字始终在最底部；日志只在它上面滚动；**不再出现“提示符一行一行重复”** | 屏幕整体 |
+| 2 | 在提示符处**什么都不按，等 2–3 分钟** | 提示符/已输入文字始终在最底部；日志只在它上面滚动；**不再出现“提示符一行一行重复”**；若屏幕异常按 **Ctrl+L** 可清屏重画 | 屏幕整体 |
+| 3.5 | `kbdtest 20` 中途按 Ctrl+C | 立刻打印 `kbdtest: stopped, N key(s) seen` 并回到提示符；不会刷屏、不会卡住 | 该行 |
 | 3 | `report` | 一次打印 版本 / 卷表 / df / 设备 / PCI + 分段日志，并把整段日志写到 ESP 的 `/diag.log`；把 U 盘插回电脑挂载 ESP 即可直接读文件 | `/diag.log`（若写失败会打印 `dmesg: cannot create`） |
 | 4 | `kbdtest 30`，先按**自带键盘**再按**底部外接键盘** | 每次按键出现 `kbdtest: key=0x.. dec=..`；两个键盘都应出字节 | 无字节时拍 `diag` 的 `xhci: USB HID keyboard ready (...)` 或 `cc=17` 行 |
 | 5 | 插上 1 TB U 盘，等 5 s，再 `dmesg -t 40` | 出现 `block: usb disk attached` / `usb volume attached`；`mount`/`drives` 能看到卷 | `xhci: hub ...`、`hub descriptor`、`probe ... result=` |
@@ -68,7 +69,8 @@
 | `input_srv` 骨架（域 29） | `[仅QEMU]` | INJECT / POLL / SET_FOCUS 自测；shell 打印 `input_srv: focus wired` | 真机确认服务启动、shell 不阻塞；接真实键盘事件是下一步，不算本轮缺口 |
 | IPC 未知 tag 回环刷屏（`nvme: unexpected tag=0`） | `[仅QEMU]` | 2026-11-28：block/ahci/xhci/net/netstack/r8169/intel_nic 对未知 tag 一律丢弃不回复；QEMU 回归无该日志 | 真机开机放置 30 分钟以上再敲命令，屏幕/`diag` 中 `nvme: unexpected tag` 应**最多一条**（含 `from=`），不再刷屏 |
 | shell 输入行被异步日志冲掉 / 提示符反复重画（“跳舞”） | `[仅QEMU]` | 2026-11-28：内核终端改为「日志覆盖当前提示符行、输入行整体下移重画」，**不再把提示符提交进历史**；提示符/口令提示之前先进入行编辑态 | 真机在提示符处停留数分钟（驱动持续打日志）：提示符始终只有底部一行，不重复、不被冲掉；回车不会一次性冒出积压日志 |
-| USB HID `Configure Endpoint cc=17` | `[未测]` | 2026-11-28：补 Average TRB Length=1024、Max ESIT Payload、SuperSpeed Max Burst（Endpoint Companion） | 真机插键盘后应出现 `xhci: USB HID keyboard ready (... spd= mps= burst= ...)`，不再 `cc=17`；随后 `kbdtest` 能看到按键字节 |
+| USB HID `Configure Endpoint cc=17` | `[未测]` | 2026-11-28：补 Average TRB Length=1024、Max ESIT Payload、SuperSpeed Max Burst；再加“填满中间 DCI”“两种 SET_CONFIGURATION 顺序”重试与失败上下文 dump | 真机插键盘后应出现 `xhci: USB HID keyboard ready (... spd= mps= burst= ...)`；若仍失败，日志里 `cc=17 ... fill=1` 与 `xhci: ctx ctrl=... slot0=... ep0=...` 是继续定位的关键 |
+| 命令输出不可见 / 提示符“冻住” | `[未测]` | 2026-11-28：shell 输出若视口在历史中会自动回底部；`readline` 新增 Ctrl+L 清屏重画 | 真机出现“只剩一个提示符、命令无输出”时按 **Ctrl+L**，应立即清屏并重画提示符；随后 `report` 生成 `/diag.log`，若文件里有命令输出则说明是显示层问题 |
 | `diag` 一次性诊断 | `[仅QEMU]` | 2026-11-28 新增；共用日志快照，分段过滤 | 真机一条 `diag` 能覆盖版本/卷表/网络/PCI 与 xhci/kbd/hub/usb/nvme/block/mount/net 日志，便于拍照 |
 | `kbdtest [秒数]` 原始按键回显 | `[仅QEMU]` | 2026-11-28 新增；轮询内核按键队列 | 真机运行 `kbdtest 30` 后按内外键盘的键，应打印 `key=0x.. dec=..`；无任何字节说明键没进内核队列 |
 | `dmesg -t [N]` 只看最后 N 行 | `[仅QEMU]` | 2026-11-28 新增；两遍扫描 + 行起点环形缓冲 | 真机 `dmesg -t 40` 只打印最近 40 行，末尾有 `dmesg: tail 40 lines (...)` |

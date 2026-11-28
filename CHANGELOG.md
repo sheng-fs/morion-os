@@ -12,6 +12,24 @@
 
 ### 修复
 
+- **`print` 在调度器初始化前 panic**（`kernel/src/video/mod.rs`）：新增的“终端前端输出强制回底部”
+  安全网原先无条件求值 `current_domain()`，而早期启动日志发生时调度器尚未初始化，
+  真机/QEMU 都会 `KERNEL PANIC: scheduler not initialized`。改为先用
+  `CONSOLE_USER != u64::MAX` 短路，绝不提前调用 `current_domain()`。
+- **命令输出“消失”兜底 + Ctrl+L 恢复**（`kernel/src/video/mod.rs`、`libmorion/src/console.rs`）：
+  - shell（终端前端）打印时若视口停在历史里，自动回到底部，保证命令输出永远可见；
+  - `readline` 新增 **Ctrl+L**：清屏并原样重画提示符 + 已输入内容，屏幕状态异常时可一键恢复。
+- **`kbdtest` 防护**（`shell.rs`）：最多打印 32 个按键（坏键不会刷爆屏幕）、每 2 s 一行心跳
+  （区分“卡住”与“在等键”）、结束固定打印 `kbdtest: done, N key(s) seen`。
+- **USB HID `cc=17` 多策略**（`xhci_srv.rs`）：在原有字段修正之外，
+  1) 失败时把 `2..dci` 的中间端点上下文也填成合法上下文（真机 AMD xHCI 对
+     `Context Entries=3` 但 DCI 2 全 0 的输入上下文回 `cc=17`）；
+  2) 兼容两种顺序：`SET_CONFIGURATION → Configure Endpoint` 失败时，改为先配置端点再
+     `SET_CONFIGURATION`；
+  3) 全部失败时 dump 输入控制 / Slot / 端点上下文的原始 dword，下次真机日志可直接定位。
+
+### 修复（首批）
+
 - **`nvme: unexpected tag=0` 无限刷屏**（`block_srv.rs`、`ahci_srv.rs`、`xhci_srv.rs`、
   `net_srv.rs`、`netstack_srv.rs`、`r8169_srv.rs`、`intel_nic.rs`）：根因是服务对
   **未知 tag** 调 `sys_reply(0)`。若对端也是服务、又同样对未知 tag 回 0，就形成

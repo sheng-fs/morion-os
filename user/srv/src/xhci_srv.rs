@@ -2486,39 +2486,31 @@ fn log_product_string(hc: &mut Xhci, s: &mut Slot, idx: u8) {
 /// - **Max Burst Size**（DWORD1 bits 15:8）在 SuperSpeed 上必须取端点伴随描述符的
 ///   `bMaxBurst`（USB2 设备恒为 0）。
 fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8, burst: u8) -> bool {
-    let (_, ep_base) = clear_input(hc);
-    wr32(hc.input_va + 4, 1 | (1 << dci));
-    // Slot 上下文原样回填（Device Address 不能丢），只改 Context Entries。
-    restore_slot_ctx(hc, &s.slot_ctx, dci);
-    let ep = input_ep_ctx(hc, ep_base, dci);
-    // EP 上下文 DWORD0：Interval 在 bits 23:16。
-    wr32(ep, (interval as u32) << 16);
-    // DWORD1：MPS(bits 31:16) | MaxBurst(bits 15:8) | EP Type=7(Interrupt IN) | CErr=3。
-    wr32(
-        ep + 4,
-        ((mps as u32) << 16) | ((burst as u32) << 8) | (7 << 3) | (3 << 1),
-    );
-    // DWORD4（偏移 16，**不是 12**：DWORD2/3 是 64 位 Dequeue Pointer）：
-    //   Max ESIT Payload Lo(bits 31:16) | Average TRB Length(bits 15:0)。
-    // 周期端点按 (MaxBurst+1)*MPS 给 ESIT；Average TRB Length 取规范建议的 1 KB。
-    let esit = ((burst as u32 + 1).saturating_mul(mps as u32)).min(0xFFFF);
-    wr32(ep + 16, (esit << 16) | 1024);
-    wr64(ep + 8, s.bulkin.pa | 1);
     // 传输入口用 `s.bulkin_dci` 敲门铃/匹配事件；不记下来就会敲到 DCI 0。
     s.bulkin_dci = dci;
     s.bulkin_mps = mps;
-    let rings = [s.bulkin.pa, s.bulkout.pa];
-    for (i, ring) in rings.iter().enumerate() {
-        wr64(ep + 8, ring | 1);
-        match hc.context_cmd(TRB_CONFIGURE_ENDPOINT, s.slot) {
-            Some(e) => {
-                let cc = trb_cc(&e);
-                if cc == CC_SUCCESS {
-                    if i == 1 {
-                        println("xhci: kbd endpoint ring retried with bulkout ring - OK");
-                    }
-                    return true;
+    let esit = ((burst as u32 + 1).saturating_mul(mps as u32)).min(0xFFFF);
+    // 多策略重试：不同 xHCI 实现（尤其 AMD USB4 路由器）对输入上下文的严格程度不同。
+    //   1) 标准做法：只加目标端点，用 bulkin 环；
+    //   2) 换 bulkout 环（排除偶发的旧环残留 / 环地址冲突）；
+    //   3) **填满中间 DCI**：真机上 Context Entries=3 但 DCI 2 全 0 的输入上下文会被
+    //      判 cc=17；把 2..dci-1 也填成合法端点上下文再试。
+    let tries = [
+        (false, s.bulkin.pa),
+        (false, s.bulkout.pa),
+        (true, s.bulkin.pa),
+    ];
+    for (fill, ring) in tries {
+        match configure_hid_once(hc, s, dci, mps, interval, burst, esit, ring, fill) {
+            Some(cc) if cc == CC_SUCCESS => {
+                if fill {
+                    println("xhci: kbd Configure Endpoint OK with filled intermediate contexts");
+                } else if ring == s.bulkout.pa {
+                    println("xhci: kbd endpoint ring retried with bulkout ring - OK");
                 }
+                return true;
+            }
+            Some(cc) => {
                 print("xhci: kbd Configure Endpoint cc=");
                 print_u64(cc as u64);
                 print(" dci=");
@@ -2533,14 +2525,11 @@ fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8, 
                 print_u64(interval as u64);
                 print(" slot=");
                 print_u64(s.slot as u64);
+                print(" fill=");
+                print_u64(u64::from(fill));
                 print(" ring=0x");
-                print_hex(*ring);
+                print_hex(ring);
                 println("");
-                // cc=17 = 输入上下文成员非法（不是"环地址错"）：换一条环无济于事，
-                // 但保留一次重试用于排除偶发的旧环残留。
-                if cc != 17 || i == 1 {
-                    return false;
-                }
             }
             None => {
                 println("xhci: kbd Configure Endpoint no completion event");
@@ -2548,7 +2537,92 @@ fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8, 
             }
         }
     }
+    // 全部失败：把实际提交的输入上下文原样打出来，下一次真机日志可直接定位哪一项非法。
+    dump_input_ctx(hc, s, dci);
     false
+}
+
+/// 按 `fill` 装配输入上下文并提交一次 Configure Endpoint；返回完成码。
+#[allow(clippy::too_many_arguments)]
+fn configure_hid_once(
+    hc: &mut Xhci,
+    s: &mut Slot,
+    dci: u32,
+    mps: u16,
+    interval: u8,
+    burst: u8,
+    esit: u32,
+    ring: u64,
+    fill: bool,
+) -> Option<u32> {
+    let (_, ep_base) = clear_input(hc);
+    let mut add = 1u32 | (1 << dci);
+    if fill {
+        // 中间的 DCI 也填成合法上下文：偶 DCI = EPn OUT（Interrupt OUT, type 3），
+        // 奇 DCI = EPn IN（Interrupt IN, type 7）。设备上不存在的端点不会收到传输，
+        // 这样填只是为了满足「Context Entries 之下的上下文不能全 0」的严格实现。
+        let mut d = 2u32;
+        while d < dci {
+            let epd = input_ep_ctx(hc, ep_base, d);
+            let is_out = d.is_multiple_of(2);
+            let etype = if is_out { 3 } else { 7 };
+            let pring = if is_out { s.bulkout.pa } else { s.bulkin.pa };
+            wr32(epd, (interval as u32) << 16);
+            wr32(
+                epd + 4,
+                ((mps as u32) << 16) | ((burst as u32) << 8) | (etype << 3) | (3 << 1),
+            );
+            wr32(epd + 16, (esit << 16) | 1024);
+            wr64(epd + 8, pring | 1);
+            add |= 1 << d;
+            d += 1;
+        }
+    }
+    wr32(hc.input_va + 4, add);
+    // Slot 上下文原样回填（Device Address 不能丢），只改 Context Entries。
+    restore_slot_ctx(hc, &s.slot_ctx, dci);
+    let ep = input_ep_ctx(hc, ep_base, dci);
+    // EP 上下文 DWORD0：Interval 在 bits 23:16。
+    wr32(ep, (interval as u32) << 16);
+    // DWORD1：MPS(bits 31:16) | MaxBurst(bits 15:8) | EP Type=7(Interrupt IN) | CErr=3。
+    wr32(
+        ep + 4,
+        ((mps as u32) << 16) | ((burst as u32) << 8) | (7 << 3) | (3 << 1),
+    );
+    // DWORD4（偏移 16，**不是 12**：DWORD2/3 是 64 位 Dequeue Pointer）：
+    //   Max ESIT Payload Lo(bits 31:16) | Average TRB Length(bits 15:0)。
+    wr32(ep + 16, (esit << 16) | 1024);
+    wr64(ep + 8, ring | 1);
+    hc.context_cmd(TRB_CONFIGURE_ENDPOINT, s.slot)
+        .map(|e| trb_cc(&e))
+}
+
+/// 失败现场：把输入控制 / Slot / 目标端点上下文的原始 dword 打出来（真机没别的取证手段）。
+fn dump_input_ctx(hc: &Xhci, s: &Slot, dci: u32) {
+    let cs = hc.ctx_size;
+    let ep_base = hc.input_va + 2 * cs;
+    let ep = ep_base + ((dci as u64) - 1) * cs;
+    print("xhci: ctx ctrl=0x");
+    print_hex((rd32(hc.input_va) as u64) | ((rd32(hc.input_va + 4) as u64) << 32));
+    print(" slot0=0x");
+    print_hex(rd32(hc.input_va + cs) as u64);
+    print(" slot1=0x");
+    print_hex(rd32(hc.input_va + cs + 4) as u64);
+    print(" slot2=0x");
+    print_hex(rd32(hc.input_va + cs + 8) as u64);
+    print(" ep0=0x");
+    print_hex(rd32(ep) as u64);
+    print(" ep1=0x");
+    print_hex(rd32(ep + 4) as u64);
+    print(" ep2=0x");
+    print_hex(rd32(ep + 8) as u64);
+    print(" ep3=0x");
+    print_hex(rd32(ep + 12) as u64);
+    print(" ep4=0x");
+    print_hex(rd32(ep + 16) as u64);
+    print(" slot=");
+    print_u64(s.slot as u64);
+    println("");
 }
 
 /// 每个控制器打印一行**探测结论**（真机跑一次 `dmesg -g probe` 就能看全整机 USB 拓扑）。
@@ -4507,12 +4581,23 @@ fn config_keyboard(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opt
     if !d.iface.hid_boot {
         println("xhci: HID is not boot subtype - trying anyway");
     }
-    if !hc.control(s, 0x00, 9, d.iface.config_value as u16, 0, 0, false, 0) {
-        println("xhci: kbd SET_CONFIGURATION FAILED");
-        probe_line(idx, d.vid, d.pid, "hid-setcfg-fail");
-        return None;
+    // 顺序兼容：多数设备（以及 Linux/USB 核心）是 SET_CONFIGURATION → Configure Endpoint；
+    // 但 xHCI 作者 BenLunt 明确建议「先配置端点，再 SET_CONFIGURATION」，且部分复合设备
+    // 在已配置状态下 Configure Endpoint 会回参数错误。两条顺序都试，谁成功用谁。
+    let cfg_first = hc.control(s, 0x00, 9, d.iface.config_value as u16, 0, 0, false, 0);
+    let mut ready = false;
+    if cfg_first {
+        ready = configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst);
     }
-    if !configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst) {
+    if !ready && configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst) {
+        if hc.control(s, 0x00, 9, d.iface.config_value as u16, 0, 0, false, 0) {
+            println("xhci: kbd configured endpoints BEFORE SET_CONFIGURATION - OK");
+            ready = true;
+        } else {
+            println("xhci: kbd SET_CONFIGURATION FAILED (after endpoint)");
+        }
+    }
+    if !ready {
         println("xhci: kbd Configure Endpoint FAILED");
         probe_line(idx, d.vid, d.pid, "hid-cfgep-fail");
         return None;

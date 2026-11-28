@@ -1670,36 +1670,56 @@ fn shell_diag() {
 ///
 /// PS/2 与外接 USB HID 键盘最终都进同一条内核按键队列，所以这里只要能看到字节，
 /// 就证明「驱动 → 内核键队列」是通的；反过来一个字节都没有，就说明问题在 HID
-/// 端点配置 / 报告解析这一层。默认观察 10 秒，Ctrl+C 提前结束。
+/// 端点配置 / 报告解析这一层。
+///
+/// 防护：最多打印 32 个按键（避免坏键把屏幕刷爆），每 2 s 打一行心跳，保证
+/// 「卡住了」和「在等键」在屏幕上一眼可辨；默认观察 10 秒，Ctrl+C 提前结束。
 fn shell_kbdtest(arg: &str) {
+    const PRINT_LIMIT: u64 = 32;
     let secs = parse_dec(arg).unwrap_or(10).clamp(1, 120);
     print("kbdtest: press keys now (");
     print_u64(secs);
-    println("s, Ctrl+C to stop)");
+    println("s, Ctrl+C to stop; max 32 keys printed)");
     let mut count = 0u64;
     let mut ticks = 0u64;
-    while ticks < secs * 100 {
+    let total_ticks = secs * 1000;
+    let mut next_beat = 2000u64;
+    while ticks < total_ticks {
         if let Some(c) = sys_key_try_read() {
             if c == 0x03 {
-                println("kbdtest: stopped");
+                print("kbdtest: stopped, ");
+                print_u64(count);
+                println(" key(s) seen");
                 return;
             }
             count += 1;
-            print("kbdtest: key=0x");
-            print_hex_pad(c as u64, 2);
-            print(" dec=");
-            print_u64(c as u64);
-            if (0x20..=0x7e).contains(&c) {
-                print(" '");
-                print(unsafe { core::str::from_utf8_unchecked(&[c]) });
-                print("'");
+            if count <= PRINT_LIMIT {
+                print("kbdtest: key=0x");
+                print_hex_pad(c as u64, 2);
+                print(" dec=");
+                print_u64(c as u64);
+                if (0x20..=0x7e).contains(&c) {
+                    print(" '");
+                    print(unsafe { core::str::from_utf8_unchecked(&[c]) });
+                    print("'");
+                }
+                println("");
+            } else if count == PRINT_LIMIT + 1 {
+                println("kbdtest: (more keys counted silently)");
             }
-            println("");
         }
-        sys_sleep(10);
+        if ticks >= next_beat {
+            print("kbdtest: still listening (");
+            print_u64(count);
+            print(" key(s), ");
+            print_u64((total_ticks - ticks) / 1000);
+            println("s left) - press any key");
+            next_beat += 2000;
+        }
+        sys_sleep(1);
         ticks += 1;
     }
-    print("kbdtest: ");
+    print("kbdtest: done, ");
     print_u64(count);
     println(" key(s) seen");
 }
