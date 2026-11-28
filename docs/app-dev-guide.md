@@ -223,7 +223,7 @@ sys_cap_send(peer_domain, CAP_KIND_SEND_TO, mfs_domain);  // 对方从此可直�
 
 | 编号 | 封装 | 参数 | 返回 | 说明 |
 | --- | --- | --- | --- | --- |
-| 4 | `sys_puts(s)` | `rdi=ptr, rsi=len` | — | 打印字符串（UTF-8 字节）。**G3c 后内核终端不再带字库**：ASCII 按 8x16 单格、其余字符画空心豆腐块（占 2 格）—— 真正的汉字渲染在用户态 `gfx_srv`；要往屏幕控制台上屏见 `libmorion::screen_mirror_on()`（G3b）。COM1 串口始终是原样 UTF-8 |
+| 4 | `sys_puts(s)` | `rdi=ptr, rsi=len` | — | 打印字符串（UTF-8 字节）。**G3c 后内核终端不再带字库**：ASCII 按 8x16 单格、其余字符画空心豆腐块（占 2 格）—— 真正的汉字渲染在用户态 `gfx_srv`；要往屏幕控制台上屏用 `morion::gfx::print()`（shell 自身不再镜像到屏幕）。COM1 串口始终是原样 UTF-8 |
 | ~~15~~ | ~~`sys_scroll_up()`~~ | — | — | **G4 退役**（不再分配）；输入与历史导航已搬出内核 |
 | ~~16~~ | ~~`sys_scroll_down()`~~ | — | — | **G4 退役**（不再分配） |
 | ~~17~~ | ~~`sys_backspace()`~~ | — | — | **G4 退役**（不再分配）；退格改由客户端库 `morion::console::readline` 处理 |
@@ -256,7 +256,7 @@ sys_cap_send(peer_domain, CAP_KIND_SEND_TO, mfs_domain);  // 对方从此可直�
 > **G4 起行编辑在客户端**：内核只做「按键字节搬运」（`gfx_srv` 是单线程服务，若让服务端阻塞等键就会饿死其它客户端）；
 > 应用要「读一行」用 [`morion::console::readline`](../user/libmorion/src/console.rs)（可打印字符入缓冲并回显、
 > `\b`/`0x7F` 退格删缓冲并擦屏、回车提交返回长度；`sys_key_read` 在客户端阻塞是免费的）。
-> 回显依赖打印出口 `print()`：只有开了屏幕镜像（`screen_mirror_on()`）才上屏，否则只进 COM1。
+> 回显依赖打印出口 `print()`：只进内核终端 + COM1（shell 不再镜像到屏幕）。
 
 ---
 

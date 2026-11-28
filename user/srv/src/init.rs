@@ -189,6 +189,12 @@ const REQUIRED: [(u64, u64); 18] = [
 static mut PENDING: [bool; SUPERVISED.len()] = [false; SUPERVISED.len()];
 /// 每个被监督域**连续快速失败**的次数（真机无卷可挂时防止重启风暴）。
 static mut RAPID_FAILS: [u32; SUPERVISED.len()] = [0; SUPERVISED.len()];
+/// 每个域**累计**重启次数（不清零）—— 兜住"每次活过 2 s 但仍在同一处失败"的慢循环。
+///
+/// 真机实测: `exfat_srv` 每次挂载失败要 3~4 s, 跨过了 [`HEALTHY_POLLS`] (2 s) 的门槛,
+/// 于是 [`RAPID_FAILS`] 每次都被清零, "连续快速失败"的闸门永远不触发, 变成无限重启 +
+/// 刷爆控制台。累计预算是不清零的最后一道闸。
+static mut TOTAL_FAILS: [u32; SUPERVISED.len()] = [0; SUPERVISED.len()];
 /// 每个被监督域**连续被采样到存活**的轮数。
 ///
 /// 只有它达到 [`HEALTHY_POLLS`] 才清零 [`RAPID_FAILS`] —— 秒退的服务在重启后总会
@@ -198,6 +204,8 @@ static mut ALIVE_POLLS: [u32; SUPERVISED.len()] = [0; SUPERVISED.len()];
 static mut GAVE_UP: [bool; SUPERVISED.len()] = [false; SUPERVISED.len()];
 /// 连续快速失败上限：到顶后停止重启并打 `init: giving up on ...`。
 const MAX_RAPID_FAILS: u32 = 4;
+/// 累计重启上限：兜住"活得够久所以快速失败计数被清零、但仍在同一处反复失败"的慢循环。
+const MAX_TOTAL_FAILS: u32 = 20;
 /// 连续存活多少轮才算"真的稳住了"（约 2 s，按 [`POLL_MS`] 折算）。
 const HEALTHY_POLLS: u32 = 50;
 
@@ -339,6 +347,18 @@ pub fn run() {
             unsafe {
                 PENDING[i] = false;
             }
+            // 服务自报「硬件/卷不存在」: 只打印一次、彻底停用本域，不再重启。
+            if sys_domain_absent(domain) != 0 {
+                unsafe {
+                    GAVE_UP[i] = true;
+                }
+                print("init: ");
+                print(name);
+                print(" (domain ");
+                print_u64(domain);
+                println(") hardware/volume absent - service disabled");
+                continue;
+            }
             // manifest ABI 不匹配: 拒绝重启（并确认后对该域彻底放弃，避免反复打印）。
             if !manifest_gate(domain) {
                 unsafe {
@@ -359,6 +379,19 @@ pub fn run() {
                 println(") - repeated rapid failures, not restarting again");
                 continue;
             }
+            // 累计预算: 见 [`TOTAL_FAILS`] 注释 —— 慢循环 (每次活过 2 s 仍在同一处失败)
+            // 不会被上面的"连续快速"闸门拦住。
+            if unsafe { TOTAL_FAILS[i] } >= MAX_TOTAL_FAILS {
+                unsafe {
+                    GAVE_UP[i] = true;
+                }
+                print("init: giving up on ");
+                print(name);
+                print(" (domain ");
+                print_u64(domain);
+                println(") - restart budget exhausted, not restarting again");
+                continue;
+            }
             // 域号必须原样回来 (内核只允许"原地重启") —— 不相等说明约定被破坏，宁可报错。
             let (revived, from_disk) = restart(domain, name);
             if revived != domain {
@@ -369,6 +402,7 @@ pub fn run() {
             }
             unsafe {
                 RAPID_FAILS[i] += 1;
+                TOTAL_FAILS[i] += 1;
             }
             restarts += 1;
             print("init: restarted ");

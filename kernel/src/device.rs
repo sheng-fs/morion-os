@@ -43,15 +43,22 @@ pub const DEVICE_MSIX_VADDR: u64 = paging::USER_SPACE_BASE + 0x84_0000;
 /// 1–4 个端口。之前只授权前 4 台，启动盘所在的控制器很可能**根本没被探测**，
 /// 表现就是"所有端口都试过，但没有一个是 U 盘"。
 ///
-/// 窗口放在 `0x60_0000` 起的空闲带：用户栈是 `[0x3F_9000, 0x40_1000)`（自栈顶向下 8 页），
-/// `0x80_0000` 起是单实例设备窗口，`0xA0_0000` 是 wifi 共享页 —— 中间这一段没人用。
-/// 16 个实例共占 `[0x60_0000, 0x7D_0000)`：CFG 16 页 + BAR 16×16 KiB + DMA 16×96 KiB。
+/// CFG / BAR 窗口放在 `0x60_0000` 起的空闲带：用户栈是 `[0x3F_9000, 0x41_9000)`
+/// （自栈顶向下 32 页），`0x80_0000` 起是单实例设备窗口，`0xA0_0000` 是 wifi 共享页。
+/// 16 个实例的 CFG + BAR 共占 `[0x60_0000, 0x65_0000)`。
+///
+/// DMA 窗口单独放在 `0x100_0000`（16 MiB）起的空洞：xHCI 每个实例要 **46 页**
+/// （184 KiB，控制器级页 + scratchpad + 6 组 slot 页 + 网络环），16 个实例共
+/// `[0x100_0000, 0x12F_0000)`，不会撞到 8 MiB 的单实例窗口 / NIC 表 / wifi 页，
+/// 也远低于 64 MiB 的 gfx 表面。**步长必须 ≥ 46 页**，否则后一个控制器的 DMA
+/// 映射会覆盖前一个控制器的 slot 页（真机 ctrl#1/2 的 Enable Slot 超时与此有关）。
 pub const DEVICE_MULTI_CFG_VADDR: u64 = paging::USER_SPACE_BASE + 0x60_0000;
 pub const DEVICE_MULTI_BAR_VADDR: u64 = paging::USER_SPACE_BASE + 0x61_0000;
-pub const DEVICE_MULTI_DMA_VADDR: u64 = paging::USER_SPACE_BASE + 0x65_0000;
-/// 单实例 BAR / DMA 步长（4 页 / 24 页）。
+pub const DEVICE_MULTI_DMA_VADDR: u64 = paging::USER_SPACE_BASE + 0x0100_0000;
+/// 单实例 BAR / DMA 步长（4 页 / 46 页）。
 pub const DEVICE_MULTI_BAR_STRIDE: u64 = 0x4000;
-pub const DEVICE_MULTI_DMA_STRIDE: u64 = 0x1_8000;
+pub const DEVICE_MULTI_DMA_STRIDE: u64 = 0x2_E000;
+const _: () = assert!(DEVICE_MULTI_DMA_STRIDE >= 46 * PAGE);
 /// 最多同时授权的设备实例数（xHCI 控制器上限；真机见过 13 个）。
 pub const DEVICE_MULTI_SLOTS: u64 = 16;
 
@@ -87,8 +94,12 @@ pub struct DeviceGrant {
     pub msix_msg_addr: u32,
     /// 页大小 (恒 4096)。
     pub page_size: u32,
-    /// 保留 (对齐 / 将来扩展)。
-    pub _reserved: u32,
+    /// 设备 PCI 位置（驱动用于日志与"同一设备的多个功能"分组）。
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    /// 保留 (对齐)。
+    pub _reserved: u8,
     /// MSI-X 表所在 BAR 映射到驱动域的虚拟地址（表在该 BAR 的 `msix_table_offset` 处）。
     /// 0 = 未映射 (未启用 MSI-X); 表与设备 BAR 同根时 = `bar_vaddr`。
     pub msix_table_vaddr: u64,
@@ -163,8 +174,22 @@ fn grant_at(
     let bar_paddr = req.bar_paddr & !(PAGE - 1);
     let dma_pages = req.dma_pages.max(1);
 
-    // -1. 打开 Memory Space + Bus Master：MMIO 与 DMA 的硬件前提。固件通常已经打开，
-    //     但真机上不能假设；漏掉时表现为队列/CORB 永远不动，驱动只能超时。
+    // -1. 先把设备从 D3hot 拉回 D0。真机 ctrl#1/2 的 xHCI 被固件留在 D3：
+    //     CAP 能读，USBCMD.RS / CRCR 却写不进去，命令环永远没有完成事件。
+    let pm_old = crate::arch::pci::set_power_d0(req.bus, req.dev, req.func);
+    if pm_old != 0 && pm_old != 0xFF {
+        crate::video::print("pci: device ");
+        crate::video::print_u64(req.bus as u64);
+        crate::video::print(":");
+        crate::video::print_u64(req.dev as u64);
+        crate::video::print(".");
+        crate::video::print_u64(req.func as u64);
+        crate::video::print(" powered D0 (was D");
+        crate::video::print_u64(pm_old as u64);
+        crate::video::println(")");
+    }
+    // -1b. 打开 Memory Space + Bus Master：MMIO 与 DMA 的硬件前提。固件通常已经打开，
+    //      但真机上不能假设；漏掉时表现为队列/CORB 永远不动，驱动只能超时。
     crate::arch::pci::enable_memory_and_bus_master(req.bus, req.dev, req.func);
 
     // 0. MSI-X。必须在写描述结构之前完成: 向量 / 表位置要写进描述。
@@ -227,6 +252,9 @@ fn grant_at(
         msix_table_offset: msix.table_offset,
         msix_msg_addr: msix.msg_addr,
         page_size: PAGE as u32,
+        bus: req.bus,
+        dev: req.dev,
+        func: req.func,
         _reserved: 0,
         msix_table_vaddr: msix.table_vaddr,
         // 默认不绑定独立 IOVA 窗口 —— DMA 仍按物理地址（恒等映射），行为零变化。

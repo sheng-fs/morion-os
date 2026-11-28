@@ -130,9 +130,7 @@ struct Nic {
 }
 
 fn idle() -> ! {
-    loop {
-        sys_sleep(500);
-    }
+    crate::common::idle_serving()
 }
 
 /// 从 EEPROM 读一个 16 位字（地址 `addr`）；超时返回 0。

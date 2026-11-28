@@ -50,7 +50,7 @@ UEFI 固件
 
 `BootInfo` 字段：`magic, version, fb_addr, fb_width, fb_height, fb_stride, fb_bpp, mmap_addr, mmap_entry_count, mmap_entry_size, svc_addr, svc_count, svc_entry_size, rsdp_addr, boot_disk_valid, boot_disk_dev, boot_disk_func`。
 
-**服务模块表（E3b）**：`svc_addr` 指向一张 `ServiceModule { domain, addr, len }` 数组（引导器放在 `LOADER_DATA` 页里），内核经 `BootInfo::service_modules()` 取用 —— `svc_entry_size` 是布局校验（两个独立编译的产物，字段不一致就判为不可用）。这是 28 个引导期服务的镜像来源（不再是内核 `include_bytes!`）。
+**服务模块表（E3b）**：`svc_addr` 指向一张 `ServiceModule { domain, addr, len }` 数组（引导器放在 `LOADER_DATA` 页里），内核经 `BootInfo::service_modules()` 取用 —— `svc_entry_size` 是布局校验（两个独立编译的产物，字段不一致就判为不可用）。这是 30 个引导期服务（域 0..29，最新为 input_srv）的镜像来源（不再是内核 `include_bytes!`）。
 
 **启动盘定位（真机收尾，version 5）**：引导器从**启动卷**的 Device Path 里取 `Pci` 节点的 `device/function`（`boot_disk_dev` / `boot_disk_func`，`boot_disk_valid` 表示是否识别成功），内核 `BootInfo::boot_disk()` 返回 `Option<(u8, u8)>`。`SAFE` 变体据此只保留「启动盘这条链上的块控制器」（class `0x01`），USB 控制器（class `0x0C`）永不裁剪 —— 真机上因此不会去碰内建 NVMe/SATA 上的其它磁盘。
 
@@ -63,7 +63,7 @@ UEFI 固件
 | `PHYS_OFFSET` | `0xFFFF_8000_0000_0000` | 物理内存 offset 映射（P4[256]） |
 | `USER_SPACE_BASE` | `0x0000_0080_0000_0000` | 用户空间基址（P4[1]） |
 | `USER_SPACE_END` | `USER_SPACE_BASE + 512 GiB` | 用户空间上界（**开区间**，P4[1] 之外就是内核/未映射；ELF 段与入口都要落在里面） |
-| `USER_STACK_TOP` / `USER_STACK_PAGES` | `USER_BASE + 0x40_1000` / 8 | 用户栈顶与页数（32 KiB）。**唯一来源**：引导期 `exec::spawn_elf_at` 与运行时 `exec::spawn_elf` 必须给出同一布局 —— 所有程序共用一套链接地址 |
+| `USER_STACK_TOP` / `USER_STACK_PAGES` | `USER_BASE + 0x41_9000` / 32 | 用户栈顶与页数（128 KiB）。**唯一来源**：引导期 `exec::spawn_elf_at` 与运行时 `exec::spawn_elf` 必须给出同一布局 —— 所有程序共用一套链接地址。栈底固定在 `+0x3F_9000`（块缓存上方），栈顶向上扩展 |
 | `HEAP_START` | `0x4444_4444_0000` | 内核堆起始虚拟地址 |
 | `HEAP_SIZE` | `4 MiB` | 内核堆大小（每任务 32 KiB 内核栈 × `MAX_TASKS = 32` ≈ 1 MiB，故留 4 MiB） |
 | `MANAGED_MEMORY` | `4 GiB` | 管理的物理内存上限 |
@@ -96,7 +96,7 @@ UEFI 固件
 | fat32 / exfat 写背缓存 | `USER_BASE + 0x22_0000` 起 | 02b-2：fat32 窗 16 页 `+0x22_0000` + 描述符 `+0x23_0000`；exfat 窗 16 页 `+0x24_0000` + 描述符 `+0x25_0000` —— 各自同址共享给 block_srv（地址必须**独家**，撞址会 `PageAlreadyMapped`） |
 | 图形表面 / 控制台后备 | `USER_BASE + 0x40_0000` 起（按域错开）/ `+0x2000_0000`（`gfx_srv` 私有） | G2/G5：客户端表面窗口 = `SURFACE_BASE = USER_BASE + 64 MiB`，再按 `domain_id * 4 MiB` 错开；窗口内含 `SURFACE_SLOTS = 3` 个 1 MiB 表面槽（`+slot*1 MiB`，多窗口用）与 `+3 MiB` 的文本页，均**同址共享**给 `gfx_srv`；`gfx_srv` 的控制台**后备表面**是其私有页（`CONSOLE_VADDR = USER_BASE + 512 MiB`，不共享）；帧缓冲映射在 `USER_BASE + 1 GiB` |
 | ELF 加载中转页 + 暂存区 | `USER_BASE + 0x1F_F000`（中转 1 页）/ `+0x20_0000` 起（暂存，最多 256 页 = 1 MiB） | 运行时可执行文件加载（E1/E2，`morion::exec`）：中转页要**共享给读取的文件服务**（同地址），暂存区只在本域内、**不共享**。⚠️ `+0x20_0000` 与 fat32 的整簇缓冲同址但**不同域**（一个是 fat32 自己的、一个是 shell/app 的），不冲突；也正因如此 `spawn_file` 的调用方不能是文件服务 |
-| 用户栈 | `USER_BASE + 0x3F_9000 .. +0x40_1000` | **8 页（32 KiB），栈顶 `+0x40_1000` 向下增长**。单页不够：VFS 请求/回复在栈上构造 `Message`（96 B payload）并层层调用，app 在最早的几次 VFS 调用就会越过一页栈底，过去靠按需分页静默补页（不可靠） |
+| 用户栈 | `USER_BASE + 0x3F_9000 .. +0x41_9000` | **32 页（128 KiB），栈顶 `+0x41_9000` 向下增长**。单页不够：VFS 请求/回复在栈上构造 `Message`（96 B payload）并层层调用，app 在最早的几次 VFS 调用就会越过一页栈底，过去靠按需分页静默补页（不可靠）。栈底保持 `+0x3F_9000` 是为了不压进 `block_srv` 的块缓存区（`+0x30_0000..+0x3F_0000`）；128 KiB 是 `xhci_srv` 热插拔枚举深度调用链的实测需要 |
 | 固定数据区 | `USER_BASE + 0x80_0000` 起 | +0x00 共享页（sender/receiver）、+0x1_0000 **设备授权描述页**（D1 起通用，原为 NVMe 专属配置结构）、+0x2_0000 BAR 窗口、+0x3_0000 DMA 块（NVMe 驱动自行排 7 页：admin 的 ASQ/ACQ + 两条 I/O 队列的 SQ/CQ + data 页 —— **布局由驱动决定**，内核只给一个连续 DMA 块） |
 | 按需分页测试地址 | `USER_BASE + 0x1_0000_0000` | sender 触发的缺页演示 |
 
@@ -189,6 +189,7 @@ UEFI 固件
 | 73 | `SYS_DEVICE_ENUM` | `rdi=索引, rsi=缓冲(40 B)` | **枚举一台已授权设备**（设备管理器 1B）：门禁 `Capability::DeviceAdmin`（只授予 `devmgr_srv`(28)）。成功写回固定 40 B `DeviceRec`（owner/BDF/VID:PID/class/BAR/DMA/MSI-X）并返回 1；越界/无权限/坏缓冲返回 0 |
 | 74 | `SYS_DMA_ALLOC` | `rdi=字节数, rsi=输出(24 B)` | **通用 DMA 池分配**（1C）：门禁 `Capability::Dma`（当前只授 app(7)）。4 KiB 向上取整，单次 ≤256 KiB、每域 ≤1 MiB、全系统 ≤64 个活动分配；物理连续、零初始化，映射到 `USER_SPACE_BASE+16 MiB` 的 1 MiB 窗口；写回 `{vaddr,paddr,len}` 并返回 1，失败 0 |
 | 75 | `SYS_DMA_FREE` | `rdi=vaddr` | **通用 DMA 池释放**：只允许释放本域登记过的地址；逐页解映射 + 归还物理帧，返回 1/0。域销毁 / 原地重启时内核自动回收该域全部分配 |
+| 76 | `SYS_CALL_CANCELABLE` | 同 `SYS_CALL(12)` | **可被 Ctrl+C 中止的同步调用**（交互式 shell 专用）：等待回复期间键队列出现 `0x03` 即按失败返回并把 `0x03` 还回队列；服务迟到的回复记在「欠账表」里，下次向同一目标域调用前丢弃。后台服务不使用（避免按键打断帧收发） |
 
 ### MSR 配置（`syscall::init()`）
 
@@ -538,12 +539,11 @@ MSI/MSI-X 的物理形式是**设备向 LAPIC 的「中断消息」地址写一�
 - 客户端 API：`morion::gfx::{print, clear_screen, move_cursor, cursor}`。
 - 自测 **GT-1**（app）：`clear_screen` → `TEXT("GT-1 ")` 断言列 = 5 → `TEXT("汉字宽字符")` 断言列 = 15（5 汉字 × 2 列）→ `move_cursor(0,20)` 再写 → 越界 `move_cursor(9999,9999)` 必被拒 → `app: GT1 text console OK (layout cols verified, framebuffer pixel readback matched)`。
 
-**G3b — shell 输出上屏**：
+**G3b — shell 输出上屏**（后续已收回）：
 
-- 内核加 `SYS_CONSOLE_READY(47)`（无能力门禁，读 `video::FB_TAKEN_OVER`）：客户端不必用一次 `SYS_CALL` 去白等图形服务。
-- `libmorion::syscall` 把打印出口收成 `sink()`（`SYS_PUTS` → 内核终端 + COM1，**可选**再镜像一份给 `gfx::print`），开关是 `screen_mirror_on()`（`static`，按进程 opt-in）。shell 打开它；app/其它服务不打开 —— 自测里成千上万条打印不该每条多一次 IPC 往返。
-- shell 启动：有界等待屏幕控制台（`CONSOLE_WAIT_MS = 1000`，每 1 ms 查一次 `SYS_CONSOLE_READY`；到点就退回只写串口）→ 确认 `SYS_CONSOLE_READY` 且 `sys_domain_alive(15)`（镜像走 `SYS_CALL`，目标没有活任务会一直等回复）→ `screen_mirror_on()`。
-- 盲测自证：开镜像后用 `GFX_OP_QUERY` 问光标，`row > 0` 打 `shell: screen console mirror OK (gfx_srv cursor advanced)`（走 `sys_puts`，只进串口，不占屏幕）。
+- 内核保留 `SYS_CONSOLE_READY(47)`（无能力门禁，读 `video::FB_TAKEN_OVER`）：客户端不必用一次 `SYS_CALL` 去白等图形服务。
+- `libmorion::syscall` 的打印出口 `sink()` 只写 `SYS_PUTS`（内核终端 + COM1）。**屏幕镜像已移除**：shell 不再把文本写进 `gfx_srv` 控制台 —— 图形构建里跑完启动自测后不会弹出覆盖画面的 shell 窗口，终端留待桌面阶段以独立窗口接回。
+- app 的自测（GS-1 / GT-1）仍直接调用 `morion::gfx::print()` 验证合成器与文本控制台。
 
 **G4 — 输入搬出内核（行编辑外移）**：
 

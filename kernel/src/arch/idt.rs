@@ -136,6 +136,22 @@ extern "x86-interrupt" fn page_fault_handler(
         crate::halt();
     }
 
+    // 用户态**栈溢出**：落进栈底下的守护页。分页器补不了这一页（它不是可分配的
+    // 堆地址），若照常转发，任务会「缺页 → 补不上 → 再执行 → 再缺页」无限循环，
+    // 该域从此不再服务任何 IPC —— 客户端（例如 shell 调网络栈、网络栈调 xhci）
+    // 会永久阻塞，连 Ctrl+C 都中断不了。这里直接终止任务：监督者要么重启它，
+    // 要么客户端拿到「目标域无存活任务」的失败返回，界面不会假死。
+    if (crate::memory::paging::USER_STACK_GUARD_PAGE..crate::memory::paging::USER_STACK_BOTTOM)
+        .contains(&fault_addr)
+    {
+        crate::video::print("user stack overflow: domain=");
+        crate::video::print_hex(crate::scheduler::current_domain());
+        crate::video::print(" cr2=0x");
+        crate::video::print_hex(fault_addr);
+        crate::video::println(" -> task terminated");
+        crate::scheduler::exit_current();
+    }
+
     // 用户态**保护违例** (P=1: 页已映射, 但这次访问的类型不被允许) —— 写只读页、
     // 执行 NX 页、访问只属内核的页都属此类。按需分页只能补"未映射的页", 补不了权限;
     // 转给分页器只会让它去映射一个**已映射**的页, 在内核里撞 `PageAlreadyMapped` panic。
@@ -187,12 +203,18 @@ extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
 
 /// 键盘中断 (IRQ1, 向量 33) — 读取 scancode 后转发给用户态键盘驱动域。
 extern "x86-interrupt" fn keyboard_handler(_stack_frame: InterruptStackFrame) {
-    let scancode = super::keyboard::read_scancode();
-    // SAFE 变体下屏幕由内核终端负责: ↑/↓/PageUp/PageDown 用于回看更早的日志。
-    // 其它键照旧转发给键盘驱动域 (kbd_srv 本来就会丢弃方向键, 两者不冲突)。
-    crate::video::handle_scancode(scancode);
-    // 中断即 IPC: 把 scancode 作为消息 tag 转发给注册了 IRQ1 的驱动域。
-    crate::irq::dispatch(1, scancode as u64);
+    // 没有实际键盘字节（伪中断 / AUX 鼠标字节）时直接回 EOI：
+    // 以前无条件读 0x60 会把残留的 0x00 当 scancode 投递给 kbd 服务，
+    // 既让「60 s 无键」诊断被反复重置成 5 s 刷屏，也可能吃掉鼠标包。
+    if let Some(scancode) = super::keyboard::read_scancode() {
+        if scancode != 0 && scancode != 0xFF {
+            // SAFE 变体下屏幕由内核终端负责: ↑/↓/PageUp/PageDown 用于回看更早的日志。
+            // 其它键照旧转发给键盘驱动域 (kbd_srv 本来就会丢弃方向键, 两者不冲突)。
+            crate::video::handle_scancode(scancode);
+            // 中断即 IPC: 把 scancode 作为消息 tag 转发给注册了 IRQ1 的驱动域。
+            crate::irq::dispatch(1, scancode as u64);
+        }
+    }
     super::pic::send_eoi();
 }
 

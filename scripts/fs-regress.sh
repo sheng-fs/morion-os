@@ -228,6 +228,12 @@ iso_bad=0
 echo "== ISO9660 只读驱动自测 (03c 续) =="
 grep -nE 'iso9660:|ISO1' "$log" 2>/dev/null || echo "(无)"
 grep -qE 'ISO1 iso9660 OK.*read=ok' "$log" 2>/dev/null || iso_bad=1
+# 输入事件服务骨架 (IN-1): input_srv (域 29) 启动并完成 shell 的焦点接线。缺任一即判失败。
+input_bad=0
+echo "== 输入事件服务骨架 (IN-1) =="
+grep -nE 'input_srv:' "$log" 2>/dev/null || echo "(无)"
+grep -qE 'input_srv: skeleton up \(events/focus ready' "$log" 2>/dev/null || input_bad=1
+grep -qE 'input_srv: focus wired' "$log" 2>/dev/null || input_bad=1
 # ② 能力审计: init 监督者按最小权限策略核对引导期的能力授权 (Spawn / Mmio / Fb / IoPort)。
 # 判据是 `cap-audit: OK` —— 出现 VIOLATION / MISSING / FAILED 都判失败 (审计本身也读日志)。
 cap_bad=0
@@ -254,7 +260,8 @@ grep -qE 'NET9 e1000e OK.*ARP reply OK' "$log" 2>/dev/null || net_bad=1
 grep -qE 'netstack: nic1 up \(e1000e OK\)' "$log" 2>/dev/null || net_bad=1
 # DRV-A: NIC 接线**表驱动** —— 协议栈从内核写入的只读 NIC 表读取网卡清单（域号/IO 页/型号），
 # 不再硬编码；两条既有拉起行（net_srv / e1000e）逐字不变。
-grep -qE 'netstack: links=3 \(virtio-net\+e1000e\+e1000\)' "$log" 2>/dev/null || net_bad=1
+# NIC 表固定含三条真实网卡；USB 网络共享（03e）永远占第四条 down 链路，故 4 条也算通过。
+grep -qE 'netstack: links=(3 \(virtio-net\+e1000e\+e1000\)|4 \(virtio-net\+e1000e\+e1000\+usb-tether\))' "$log" 2>/dev/null || net_bad=1
 # DRV-B: 第三台网卡 e1000 (Intel 82540EM) —— 驱动自测 (ARP 应答) + 协议栈把它当 NIC2 出口
 # (同 NIC1 的 socket API, 真实 TX 触发 ICMP 不可达回程)。
 grep -qE 'NET15 e1000\(82540EM\) OK.*ARP reply OK' "$log" 2>/dev/null || net_bad=1
@@ -313,4 +320,4 @@ grep -qE 'app: SEC1\.\.10 adversarial suite OK' "$log" 2>/dev/null || sec_bad=1
 echo "== 失败明细 =="
 grep -nE 'FAILED|PANIC' "$log" 2>/dev/null | grep -v "$harmless" || echo "(无)"
 
-[ "${done_n:-0}" -ge 1 ] && [ "${fail_n:-0}" -eq 0 ] && [ "${host_bad:-0}" -eq 0 ] && [ "${vblk_bad:-0}" -eq 0 ] && [ "${ahci_bad:-0}" -eq 0 ] && [ "${usb_bad:-0}" -eq 0 ] && [ "${iso_bad:-0}" -eq 0 ] && [ "${cap_bad:-0}" -eq 0 ] && [ "${net_bad:-0}" -eq 0 ] && [ "${sec_bad:-0}" -eq 0 ]
+[ "${done_n:-0}" -ge 1 ] && [ "${fail_n:-0}" -eq 0 ] && [ "${host_bad:-0}" -eq 0 ] && [ "${vblk_bad:-0}" -eq 0 ] && [ "${ahci_bad:-0}" -eq 0 ] && [ "${usb_bad:-0}" -eq 0 ] && [ "${iso_bad:-0}" -eq 0 ] && [ "${input_bad:-0}" -eq 0 ] && [ "${cap_bad:-0}" -eq 0 ] && [ "${net_bad:-0}" -eq 0 ] && [ "${sec_bad:-0}" -eq 0 ]

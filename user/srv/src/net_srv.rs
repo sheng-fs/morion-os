@@ -1393,9 +1393,7 @@ fn dhcp_acquire(nic: &mut Nic, g: &DeviceGrant, mac: u64) -> Option<DhcpLease> {
 
 /// 永不返回的保活循环（无设备 / 初始化失败时用）。
 fn idle() -> ! {
-    loop {
-        sys_sleep(500);
-    }
+    crate::common::idle_serving()
 }
 
 /// 域 16 — net_srv：virtio-net modern 驱动（N2）。

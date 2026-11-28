@@ -31,6 +31,12 @@ const NETS_OP_PING6: u64 = 16;
 /// DNS 查询（私有扩展，与 `netstack_srv` 本地常量一致）：`port` = QTYPE，`len` = 域名长度，
 /// 共享页 `buf` 先放域名、成功后就地写入 16 字节地址。回复 1 = 缓存命中，2 = 网络应答，0 = 失败。
 const NETS_OP_DNS: u64 = 17;
+/// 手动重新发起 DHCP（`dhcp` / `dhcp renew`）：`sock` = 网卡索引。
+const NETS_OP_DHCP_RENEW: u64 = 18;
+/// 手动设置静态 IPv4（`ip <nic> <addr>/<prefix> ...`）。共享页写入 [`StaticIp`]。
+const NETS_OP_SET_IP: u64 = 19;
+/// 切回 DHCP（`ip dhcp <nic>`）：清静态配置并重新 DISCOVER。
+const NETS_OP_SET_DHCP: u64 = 20;
 const NETS_PAYLOAD_MAX: u64 = 1472;
 /// DNS 域名最大长度（与 netstack 缓存一致）。
 const DNS_NAME_MAX: u64 = 64;
@@ -515,7 +521,8 @@ pub fn link_info(nic: u64) -> Option<LinkInfo> {
     if !ensure() {
         return None;
     }
-    if call(NETS_OP_NETINFO, nic, 0, 0, 0) == 0 {
+    let r = call(NETS_OP_NETINFO, nic, 0, 0, 0);
+    if r == 0 || r == u64::MAX {
         return None;
     }
     Some(unsafe { core::ptr::read_unaligned(share_vaddr() as *const LinkInfo) })
@@ -526,12 +533,80 @@ pub fn link_infos(out: &mut [LinkInfo]) -> usize {
     if !ensure() {
         return 0;
     }
-    let n = call(NETS_OP_NETINFO, u64::MAX, 0, 0, 0) as usize;
+    let r = call(NETS_OP_NETINFO, u64::MAX, 0, 0, 0);
+    // u64::MAX = 调用被 Ctrl+C 中止 / 服务不可用；不能当成条数，否则会拷出垃圾。
+    if r == u64::MAX {
+        return 0;
+    }
+    let n = r as usize;
     let m = n.min(out.len());
     unsafe {
         core::ptr::copy_nonoverlapping(share_vaddr() as *const LinkInfo, out.as_mut_ptr(), m);
     }
     m
+}
+
+/// 手动重新发起 DHCP（`dhcp` / `dhcp renew`）；成功返回 true。
+pub fn dhcp_renew(nic: u64) -> bool {
+    if !ensure() {
+        return false;
+    }
+    call(NETS_OP_DHCP_RENEW, nic, 0, 0, 0) == 1
+}
+
+/// 切回 DHCP（清静态配置并重新 DISCOVER）；成功返回 true。
+pub fn use_dhcp(nic: u64) -> bool {
+    if !ensure() {
+        return false;
+    }
+    call(NETS_OP_SET_DHCP, nic, 0, 0, 0) == 1
+}
+
+/// 静态 IPv4 配置（写进共享页，服务端整体读走）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StaticIp {
+    nic: u64,
+    ip: [u8; 4],
+    mask: [u8; 4],
+    gw: [u8; 4],
+    dns: [u8; 4],
+}
+
+/// 前缀长度 → 点分掩码（`/24` → 255.255.255.0）。
+fn prefix_to_mask(prefix: u8) -> [u8; 4] {
+    let bits = prefix.min(32) as u32;
+    let v = if bits == 0 {
+        0u32
+    } else {
+        u32::MAX << (32 - bits)
+    };
+    [
+        ((v >> 24) & 0xFF) as u8,
+        ((v >> 16) & 0xFF) as u8,
+        ((v >> 8) & 0xFF) as u8,
+        (v & 0xFF) as u8,
+    ]
+}
+
+/// 手动设置静态 IPv4（关闭该网卡的 DHCP）；成功返回 true。
+///
+/// `prefix` 是 CIDR 前缀长度（1..=32）；`gw` / `dns` 可全 0（不配网关 / 不配 DNS）。
+pub fn set_static(nic: u64, ip: [u8; 4], prefix: u8, gw: [u8; 4], dns: [u8; 4]) -> bool {
+    if !ensure() || prefix == 0 || prefix > 32 {
+        return false;
+    }
+    let cfg = StaticIp {
+        nic,
+        ip,
+        mask: prefix_to_mask(prefix),
+        gw,
+        dns,
+    };
+    unsafe {
+        core::ptr::write_unaligned(share_vaddr() as *mut StaticIp, cfg);
+    }
+    call(NETS_OP_SET_IP, nic, 0, 0, 0) == 1
 }
 
 /// IPv4 ICMP echo（`ping`）。返回是否收到应答。

@@ -42,12 +42,37 @@ pub struct Message {
 /// 全局邮箱表: 每个域一个消息队列。
 static MAILBOXES: Mutex<Vec<VecDeque<Message>>> = Mutex::new(Vec::new());
 
+/// 每个域「被取消的同步调用」还欠着哪个目标域的一条回复 (`NO_OWED` = 没有)。
+///
+/// 用户按 Ctrl+C 放弃等待后，服务仍可能把回复发回来；那条迟到的回复如果被下一次
+/// 调用误当成自己的结果，请求/回复就错位了。故记下目标域，下次调用前先把它丢掉。
+static OWED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+const NO_OWED: u64 = u64::MAX;
+
+fn owed_of(me: u64) -> u64 {
+    OWED.lock().get(me as usize).copied().unwrap_or(NO_OWED)
+}
+
+fn set_owed(me: u64, to: u64) {
+    let mut o = OWED.lock();
+    let i = me as usize;
+    while o.len() <= i {
+        o.push(NO_OWED);
+    }
+    o[i] = to;
+}
+
 /// 初始化 IPC (创建 `domain_count` 个邮箱)。
 pub fn init(domain_count: usize) {
     let mut boxes = MAILBOXES.lock();
     boxes.clear();
     for _ in 0..domain_count {
         boxes.push(VecDeque::new());
+    }
+    let mut owed = OWED.lock();
+    owed.clear();
+    for _ in 0..domain_count {
+        owed.push(NO_OWED);
     }
 }
 
@@ -57,6 +82,7 @@ pub fn init(domain_count: usize) {
 /// (见 `domain::slot_for`), 所以这里同时起到"清掉上一个域遗留消息"的作用。
 pub fn add_domain(id: u64) {
     set_mailbox(id, VecDeque::new());
+    set_owed(id, NO_OWED);
 }
 
 /// 域销毁时调用: 丢掉该域邮箱里未读的消息。
@@ -65,6 +91,7 @@ pub fn add_domain(id: u64) {
 /// 新域会捡到旧消息。
 pub fn remove_domain(id: u64) {
     set_mailbox(id, VecDeque::new());
+    set_owed(id, NO_OWED);
 }
 
 /// 把 `id` 的邮箱整体替换成 `box_` —— 不够长就在表尾补齐空邮箱。
@@ -227,6 +254,19 @@ pub fn try_receive() -> Option<Message> {
 ///
 /// 正常调用不受影响: 回复通常在 1~2 个时钟 tick 内到达 (500 Hz → 2~4 ms), 早于超时。
 pub fn call(to: u64, tag: u64, payload: &[u8]) -> Message {
+    call_inner(to, tag, payload, false)
+}
+
+/// 与 [`call`] 相同，但**Ctrl+C 可以中止等待**（交互式 shell 专用）。
+///
+/// 服务卡住/过载时，用户按 Ctrl+C 不必再等内核把整机拖死：这里从键队列取走那个
+/// `0x03`，把这次调用按失败返回，并把 `0x03` 交还队列（行编辑器随后会显示 `^C`）。
+/// 服务迟到的回复由 `OWED` 记下，在下一次向同一目标域调用前丢弃，避免回复错位。
+pub fn call_cancellable(to: u64, tag: u64, payload: &[u8]) -> Message {
+    call_inner(to, tag, payload, true)
+}
+
+fn call_inner(to: u64, tag: u64, payload: &[u8], cancellable: bool) -> Message {
     x86_64::instructions::interrupts::disable();
     let me = crate::scheduler::current_domain();
 
@@ -238,6 +278,27 @@ pub fn call(to: u64, tag: u64, payload: &[u8]) -> Message {
     if !crate::domain::is_alive(to) || crate::scheduler::live_tasks(to) == 0 {
         x86_64::instructions::interrupts::enable();
         return failed();
+    }
+
+    // 上一次被 Ctrl+C 取消的调用还欠着同一条回复: 先等它到达并丢弃。
+    // 只清「同一个目标域」的迟到回复 —— 不同域的消息不能动。
+    if owed_of(me) == to {
+        loop {
+            if take_reply(me, to).is_some() {
+                set_owed(me, NO_OWED);
+                break;
+            }
+            if crate::scheduler::live_tasks(to) == 0 {
+                set_owed(me, NO_OWED);
+                break;
+            }
+            if cancellable && crate::key::take_cancel() {
+                // 连"清理迟到回复"也不等了；欠账保留，下次再清。
+                x86_64::instructions::interrupts::enable();
+                return failed();
+            }
+            crate::scheduler::block_current_timeout_ms(me, CALL_POLL_MS);
+        }
     }
 
     // 构造并投递请求 (回复路径不设容量上限: 请求队列满时宁可排队也不能丢)。
@@ -259,15 +320,7 @@ pub fn call(to: u64, tag: u64, payload: &[u8]) -> Message {
     loop {
         crate::scheduler::block_current_timeout_ms(me, CALL_POLL_MS);
 
-        let reply = {
-            let mut boxes = MAILBOXES.lock();
-            boxes.get_mut(me as usize).and_then(|mbox| {
-                let idx = mbox.iter().position(|m| m.from == to);
-                idx.and_then(|i| mbox.remove(i))
-            })
-        };
-
-        if let Some(r) = reply {
+        if let Some(r) = take_reply(me, to) {
             x86_64::instructions::interrupts::enable();
             return r;
         }
@@ -276,7 +329,22 @@ pub fn call(to: u64, tag: u64, payload: &[u8]) -> Message {
             x86_64::instructions::interrupts::enable();
             return failed();
         }
+        if cancellable && crate::key::take_cancel() {
+            set_owed(me, to);
+            // Ctrl+C 已被 `take_cancel` 消费且等待期间的输入一并清空 ——
+            // 不把 0x03 还回队列：调用方按失败返回后行编辑器会给出干净提示符。
+            x86_64::instructions::interrupts::enable();
+            return failed();
+        }
     }
+}
+
+/// 从 `me` 的邮箱里取出来自 `to` 的一条回复（不取别的消息）。
+fn take_reply(me: u64, to: u64) -> Option<Message> {
+    let mut boxes = MAILBOXES.lock();
+    let mbox = boxes.get_mut(me as usize)?;
+    let idx = mbox.iter().position(|m| m.from == to)?;
+    mbox.remove(idx)
 }
 
 /// 构造一条「调用失败」的回复 (无能力 / 目标域已死)。

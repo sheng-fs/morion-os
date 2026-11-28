@@ -176,6 +176,31 @@ pub struct Message {
     pub payload: [u8; PAYLOAD_LEN],
 }
 
+/// 「服务不可用」时的统一降级循环：**必须回复**每个请求（回 0 = 失败）。
+///
+/// Morion 的 IPC 是同步的（`SYS_CALL` 一直阻塞到对方回复），所以服务一旦进入
+/// 「只是睡、不收消息」的 idle，调用它的客户端就会**永久卡死** —— 真机症状是
+/// 「第一条命令正常，第二条（ping / 探测设备）不动了，Ctrl+C 才回来」。
+///
+/// 成熟系统的做法是让失败**立刻可见**而不是阻塞：Linux 对已下线网卡直接返回
+/// `ENETDOWN`；QNX 的服务端 Channel 失效时 `Send` 立即返回 `ESRCH`。这里等价地
+/// 让降级服务保持存活、对每个请求回 0，上层据此打印「不可用」。
+pub fn idle_serving() -> ! {
+    let mut msg = Message {
+        from: 0,
+        to: 0,
+        tag: 0,
+        payload: [0; PAYLOAD_LEN],
+    };
+    loop {
+        if sys_try_recv(&mut msg as *mut Message as *mut u8) != u64::MAX {
+            let _ = sys_reply(0);
+        } else {
+            sys_sleep(20);
+        }
+    }
+}
+
 /// 缺页信息 (与内核 `pager::PageFaultInfo` 布局一致, 24 字节)。
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -213,6 +238,22 @@ pub const NET_OP_TX: u64 = 0;
 pub const NET_OP_RX: u64 = 1;
 /// 取网卡 MAC: 回复 = MAC (低 48 位; 全 0 表示无网卡)。
 pub const NET_OP_INFO: u64 = 2;
+
+/// 驱动 → netstack 的**链路就绪通知**（单向 `send`，不要求回复）。
+///
+/// payload 前 6 字节 = 新链路的 MAC。USB 网络共享是运行期热插拔的：驱动在设备
+/// 配置好之后主动通知协议栈，协议栈据此拉起 DHCP。这样协议栈主循环里就不必
+/// 周期性地**同步调用**驱动去探活 —— 那个调用会在驱动忙于枚举时把 netstack
+/// 和 shell 一起阻塞住（Ctrl+C 也救不回来）。
+pub const NET_LINK_UP_TAG: u64 = 0x4E45_544C; // "NETL"
+
+/// 链路**断开**通知（驱动拔线 / 手机切换 USB 模式时发）：
+/// payload 前 6 字节是原来的 MAC，全部 0 表示"不指定哪张网卡"。
+///
+/// 没有这条通知时协议栈会一直认为链路是 up 的：手机重枚举后新的 UP 通知因为
+/// "已经 up" 被忽略，DHCP 再也不会重新发起 —— 真机上表现就是
+/// `nic0 up ipv4=0.0.0.0 gw=0.0.0.0` + `netstack: no route`。
+pub const NET_LINK_DOWN_TAG: u64 = 0x4E45_5444; // "NETD"
 
 /// 单帧最大字节数 (以太帧上界 ~1518; 取 2 KiB 对齐, 共享页一页足够)。
 pub const NET_FRAME_MAX: u64 = 2048;
@@ -257,6 +298,8 @@ pub const NIC_KIND_E1000: u64 = 3;
 pub const NIC_KIND_WIFI: u64 = 4;
 /// 网卡型号：Realtek RTL8168/8111（r8169_srv，域 26）。
 pub const NIC_KIND_R8169: u64 = 5;
+/// 网卡型号：USB 网络共享（xhci_srv，域 19；CDC-ECM / RNDIS）。
+pub const NIC_KIND_USB: u64 = 6;
 
 /// 一条网卡接线：驱动服务域 + 帧共享页 VA + 型号。
 #[repr(C)]
@@ -1369,6 +1412,83 @@ pub fn mfs_now() -> u64 {
     }
     0
 }
+
+// ---------------------------------------------------------------------------
+// 输入事件服务 IPC（input_srv，域 29）—— IN-1「事件 + 焦点路由」骨架
+// ---------------------------------------------------------------------------
+//
+// 面向 GUI 的输入结构：内核键队列只是驱动侧临时来源，这里把输入**事件化**并以
+// 焦点域号路由。将来图形界面就是一个客户端：`POLL` 取事件、`SET_FOCUS` 抢焦点。
+
+/// 输入事件服务域号（与内核建域顺序一致）。
+pub const INPUT_DOMAIN: u64 = 29;
+/// 焦点域的默认值（shell，域 8）。
+pub const SHELL_DOMAIN: u64 = 8;
+/// 协议版本（STATUS 回写，骨架阶段为 1）。
+pub const INPUT_PROTO_VERSION: u64 = 1;
+/// 一次 POLL 最多拷出的事件条数（共享页 4 KiB 内留足余量）。
+pub const INPUT_POLL_MAX: usize = 64;
+/// 一次 INJECT 最多接收的事件条数。
+pub const INPUT_INJECT_MAX: usize = 64;
+
+/// 事件类型。
+pub const INPUT_EV_PRESS: u8 = 1;
+pub const INPUT_EV_RELEASE: u8 = 2;
+pub const INPUT_EV_REPEAT: u8 = 3;
+/// 修饰键位（`InputEvent.mods` / `InputStatus.mods` 的位）。
+pub const INPUT_MOD_SHIFT: u8 = 1;
+pub const INPUT_MOD_CTRL: u8 = 2;
+pub const INPUT_MOD_ALT: u8 = 4;
+
+/// 请求/回复 tag（"INPU"）。
+pub const INPUT_REQ_TAG: u64 = 0x494E_5055;
+/// `INPUT_OP_*`：状态 / 设焦点 / 取事件 / 注入事件。
+pub const INPUT_OP_STATUS: u64 = 0;
+pub const INPUT_OP_SET_FOCUS: u64 = 1;
+pub const INPUT_OP_POLL: u64 = 2;
+pub const INPUT_OP_INJECT: u64 = 3;
+
+/// 一条输入事件（4 字节，小端）。
+///
+/// ```text
+/// 0      kind u8  (INPUT_EV_*)
+/// 1      code u8  (键码/扫描码，由驱动翻译)
+/// 2      mods u8  (INPUT_MOD_* 位图快照)
+/// 3      _pad u8
+/// ```
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct InputEvent {
+    pub kind: u8,
+    pub code: u8,
+    pub mods: u8,
+    pub _pad: u8,
+}
+
+/// 输入服务请求（与 `morion::input::InputReq` 逐字段一致，24 字节）。
+///
+/// `arg`/`buf` 按 op 解释：SET_FOCUS = 目标域；POLL = 输出页（事件数组）；
+/// INJECT = `arg` 条事件在 `buf` 页里。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InputReq {
+    pub op: u64,  // INPUT_OP_*
+    pub arg: u64, // op 相关参数
+    pub buf: u64, // 共享页 va
+}
+
+/// 输入服务状态快照（`INPUT_OP_STATUS` 输出到共享页，24 字节）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InputStatus {
+    pub version: u64, // INPUT_PROTO_VERSION
+    pub focus: u64,   // 当前焦点域
+    pub mods: u64,    // 修饰键位图（INPUT_MOD_*）
+}
+
+const _: () = assert!(core::mem::size_of::<InputEvent>() == 4);
+const _: () = assert!(core::mem::size_of::<InputReq>() == 24);
+const _: () = assert!(core::mem::size_of::<InputStatus>() == 24);
 
 /// 单次读取 RTC 并转成 Unix 秒; 等 update-in-progress 清零后读, 字段不合法返回 None。
 fn cmos_rtc_snapshot() -> Option<u64> {

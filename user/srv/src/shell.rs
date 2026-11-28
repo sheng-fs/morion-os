@@ -333,10 +333,6 @@ fn resolve_in_cwd(cwd: &str, arg: &str) -> Option<&'static str> {
     }
 }
 
-/// 等屏幕控制台就绪的上限 (毫秒)。`gfx_srv` 接管帧缓冲的实测量级是几十毫秒; 这个上限只是
-/// 「最坏情况别把 shell 卡住」的保险 —— 到点就退回"只写串口/内核终端"的老路。
-const CONSOLE_WAIT_MS: u64 = 1000;
-
 /// shell 命令名（Tab 补全用；与 [`shell_exec`] 的 match 保持一致）。
 const COMMANDS: &[&str] = &[
     "help",
@@ -411,6 +407,17 @@ const COMMANDS: &[&str] = &[
 /// 域 8 — Shell: 分配结果页 → 循环「提示符 → 读行 → 执行命令」。
 /// shell 主入口（G4：输入完全在用户态，内核只搬按键字节）。
 pub fn run() {
+    // 交互式前端：此后本域所有同步 IPC 都走 `SYS_CALL_CANCELABLE` —— 服务卡住时
+    // 用户按 Ctrl+C 就能中止等待、回到提示符，而不是整机停住（只有方向键还能翻屏）。
+    // 驱动/后台服务**不**置这个标志，避免按键打断它们的帧收发。
+    morion::syscall::set_interactive(true);
+
+    // 输入事件服务骨架接线 (IN-1): 把焦点设为本域 (shell=8)。此后 GUI/驱动走 input_srv
+    // 的事件通路 (POLL/SET_FOCUS), 内核键队列仅作为驱动侧的临时来源。
+    if morion::input::set_focus(morion::syscall::domain_id()) {
+        println("input_srv: focus wired");
+    }
+
     // 分配 shell 专用结果页并共享给各文件服务 (同地址映射); ls/cat 的结果写在此页。
     if sys_alloc_page(vfs::SHELL_RESULT_BUF) != 1 {
         println("shell: alloc result buf FAILED");
@@ -428,6 +435,8 @@ pub fn run() {
         || sys_share_page(vfs::SHELL_RESULT_BUF, vfs::EXT2_DOMAIN) != 1
         || sys_share_page(vfs::SHELL_RESULT_BUF, vfs::EXFAT_DOMAIN) != 1
         || sys_share_page(vfs::SHELL_RESULT_BUF, DEVMGR_DOMAIN) != 1
+        // `mount` 要读卷表: block_srv 把 VolumeDesc 数组写进调用方的共享页。
+        || sys_share_page(vfs::SHELL_RESULT_BUF, BLOCK_DOMAIN) != 1
     {
         println("shell: share result buf FAILED");
         return;
@@ -441,48 +450,23 @@ pub fn run() {
         println("shell: share write buf FAILED");
         return;
     }
-    // G3b: 帧缓冲归用户态后, 把 shell 的输出**镜像**一份到屏幕控制台 (`gfx_srv`) —— 内核终端
-    // 与 COM1 那条路照旧, 屏幕只是"多出来的一份" (D6: 串口是回归的命脉, 绝不能替换掉)。
-    //
-    // `gfx_srv` 是后启动的服务域 (域 15), 帧缓冲要等它接管之后才写得进去, 故在这里**有界等待**
-    // 一下; 上限到点就走"没有屏幕"的老路 —— 绝不能因为它没起来就把 shell 卡死。
-    //
-    // V2 无图形变体 (`NOGUI`): 不等控制台、不开屏幕镜像, 输入/回显直接走串口
-    // (G4 的 `readline` 本就只依赖 `SYS_KEY_READ` + `sink`, 不依赖 `gfx_srv`)。
-    let mut mirrored = false;
+    // 屏幕归 `gfx_srv` 的合成器独占: shell 的输出只走内核终端 + COM1, **不再镜像到屏幕**。
+    // 图形构建里跑完启动自测后不会再弹出 shell 文本窗口 —— 屏幕上只保留测试/合成器画面;
+    // 终端等桌面阶段再以独立窗口的形式接回。NOGUI / SAFE 变体本来就用内核文字控制台, 不受影响。
     if NOGUI {
-        println("shell: no-gui build (screen mirror off; serial console only)");
-    } else {
-        let mut waits = 0u64;
-        while waits < CONSOLE_WAIT_MS && !sys_console_ready() {
-            sys_sleep(1);
-            waits += 1;
-        }
-        mirrored = sys_console_ready() && sys_domain_alive(morion::gfx::GFX_DOMAIN) != 0;
-        if mirrored {
-            // 镜像走 `SYS_CALL`, 目标域没有活任务时会一直等回复, 故上面先确认它活着。
-            screen_mirror_on();
-        }
+        println("shell: no-gui build (screen mirror off; kernel text console + serial)");
     }
+    println("shell: output goes to kernel terminal + COM1 (no on-screen shell window)");
 
     println("shell: type 'help' for commands");
+    // 构建指纹: 真机上验证「刷的是不是带 Ctrl+C 取消的镜像」就看这一行。
+    println("shell: interactive cancel enabled (Ctrl+C aborts a stuck command)");
     // V1 取证: 启动即报告版本串 —— 自动化回归无需交互就能在串口日志里读到,
     // 变体后缀 (`-nogui`) 与构建号也在其中 (交互式 `uname` / `version` 打同一份串)。
     shell_version();
-    // 用户态打印中文: 一份经 `SYS_PUTS` 给内核终端 (内核顺带写 COM1), 开了屏幕镜像再给
-    // `gfx_srv` 一份 —— Ring 3 的 UTF-8 一路走到 16x16 点阵字形 (全角标点是双宽度)。
+    // 用户态打印中文: 经 `SYS_PUTS` 给内核终端 (内核顺带写 COM1)。图形构建下不再把
+    // shell 文字镜像到屏幕 —— 屏幕只留给 gfx 合成器与测试画面。
     println("你好，世界！MorionOS 终端支持中文、全角标点与宽窄混排。");
-
-    // G3b 自证 (串口可见, 不占屏幕控制台): 上面两行已过屏幕镜像写进 `gfx_srv` 的终端,
-    // 问一下它的光标就知道字真的落了笔 —— 盲测环境下这就是"shell 输出上屏"的证据。
-    if mirrored {
-        match morion::gfx::cursor() {
-            Some((_, row)) if row > 0 => {
-                sys_puts("shell: screen console mirror OK (gfx_srv cursor advanced)\n")
-            }
-            _ => sys_puts("shell: screen console mirror FAILED (gfx_srv cursor not advanced)\n"),
-        }
-    }
 
     // 初始工作目录为根；初始会话是命名系统主体 `system:init`（见下方绑定）。
     let mut st = ShellState {
@@ -525,9 +509,7 @@ pub fn run() {
     // SAFE 变体 (真机) 下 `gfx_srv` 不接管帧缓冲, 屏幕归**内核终端**: 输出经
     // `SYS_PUTS` 照样上屏, 输入照旧来自 `kbd_srv` 的按键队列 —— 所以这里绝不能退出。
     // 从前直接 `return` 的后果就是真机永远没有命令行 (屏幕上只剩内核日志)。
-    if !mirrored && !NOGUI {
-        println("shell: gfx console not taken over - using kernel terminal");
-    }
+    // (屏幕是否被 gfx 接管已在启动时报告过, 这里不再重复打印。)
 
     let mut line = [0u8; SHELL_LINE_MAX];
     // 提示符先拼成一个字符串：Tab 补全需要换行重画时由 readline 原样再打一遍。
@@ -596,6 +578,15 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             println("  run <file>     load a .mex program from a file and run it (new domain)");
             println("  wget [path]    fetch a page from the guest's built-in HTTP server (10.0.2.15:80)");
             println("  net            show link status (kind / mac / ipv4 / gw / ipv6)");
+            println("  dhcp [nic]     restart DHCP on a link (alias: dhcp renew [nic])");
+            println(
+                "  ip             same as `net`; `ip dhcp <nic>` back to DHCP; `ip <nic> <addr>/<prefix> [gw A] [dns B]` set static IPv4",
+            );
+            println("  mount          list mounts and volumes; `mount <vol|C:> [path]` mount a volume by hand");
+            println(
+                "  drives         same volume table with drive letters (C: = vol 0, D: = vol 1, …)",
+            );
+            println("  umount <path>  unmount a path mounted with `mount`");
             println("  ping <ip|host> ICMP echo over IPv4 (IPv6 literal delegates to ping6)");
             println("  ping6 <ip|host>  ICMPv6 echo over IPv6");
             println("  dns <name>     resolve A and AAAA records (alias: nslookup)");
@@ -659,7 +650,8 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             println("  clear          clear screen");
             println("  poweroff       power off the machine (ACPI S5; alias: halt/shutdown)");
             println("  reboot         reset and restart the machine");
-            println("  (Ctrl+C: cancel the current input line, or abort a long dump like dmesg)");
+            println("  (Ctrl+C: cancel the current input line, abort a long dump like dmesg,");
+            println("           or give up waiting on a stuck service and return to the prompt)");
             println("  (mounts: / = fat32, /tmp = tmpfs, /mfs = MorionFS, /ext2 = ext2 ro, /usb = exFAT)");
             println(
                 "  (extra volumes auto-mounted as /usb<N>, N = volume id in the boot volume list)",
@@ -682,6 +674,11 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
         "run" => shell_run(st, arg),
         "wget" => shell_wget(arg),
         "net" | "ifconfig" => shell_net(),
+        "dhcp" => shell_dhcp(arg),
+        "ip" => shell_ip(arg),
+        "mount" => shell_mount(arg),
+        "drives" => shell_mount(""),
+        "umount" => shell_umount(arg),
         "ping" => shell_ping(arg),
         "ping6" => shell_ping6(arg),
         "dns" | "nslookup" => shell_dns(arg),
@@ -731,13 +728,9 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             }
         }
         "clear" => {
-            // 屏幕已交 gfx_srv 时清的是**屏幕控制台** (内核终端此时根本不画屏);
-            // 没交出去 (极早期) 才回落到内核终端。
-            if sys_console_ready() {
-                morion::gfx::clear_screen();
-            } else {
-                sys_clear();
-            }
+            // shell 只在内核文字控制台 (NOGUI / SAFE) 上作可见输出; 图形构建里屏幕归
+            // gfx_srv 合成器, `clear` 不碰屏幕, 只清内核终端。
+            sys_clear();
         }
         "poweroff" | "halt" | "shutdown" => {
             println("poweroff: ACPI S5 ...");
@@ -886,9 +879,18 @@ fn shell_net() {
         print(" mac=");
         print_mac(l.mac_bytes());
         print(" ipv4=");
-        print_ipv4(l.ipv4());
+        if l.ipv4() == [0, 0, 0, 0] {
+            // 链路 up 但没有地址 = DHCP 还在等：直接写 0.0.0.0 容易误以为配置错了。
+            print(if l.is_up() { "no-lease" } else { "none" });
+        } else {
+            print_ipv4(l.ipv4());
+        }
         print(" gw=");
-        print_ipv4(l.gw4());
+        if l.gw4() == [0, 0, 0, 0] {
+            print("none");
+        } else {
+            print_ipv4(l.gw4());
+        }
         if l.v6_up != 0 {
             print(" ipv6=");
             print_ipv6(&l.v6);
@@ -897,6 +899,424 @@ fn shell_net() {
         }
         println("");
         i += 1;
+    }
+}
+
+/// `dhcp [nic]` / `dhcp renew [nic]` — 手动重发 DHCP DISCOVER（自动获取失败时用）。
+fn shell_dhcp(arg: &str) {
+    let mut it = arg.split_whitespace();
+    let mut next_nic = || -> Option<u64> {
+        match it.next() {
+            None => Some(0),
+            Some("renew") | Some("restart") => Some(0),
+            Some(s) => parse_dec(s),
+        }
+    };
+    let nic = match next_nic() {
+        Some(n) => n,
+        None => {
+            println("usage: dhcp [renew] [nic]");
+            return;
+        }
+    };
+    if morion::net::dhcp_renew(nic) {
+        print("dhcp: renew started on nic");
+        print_u64(nic);
+        println("  (waiting up to 2s for a lease)");
+        // 协议栈每 500 ms 重发一次 DISCOVER；睡 2 s 再查一次，用户不用自己抢时机。
+        // netstack 在自己的域里继续收包，这里的 sleep 不会挡住 DHCP。
+        sys_sleep(2000);
+        shell_net();
+    } else {
+        print("dhcp: failed on nic");
+        print_u64(nic);
+        println("  (link down? try `net`; or set a static address with `ip`)");
+    }
+}
+
+/// `ip` — 无参数等同 `net`；`ip dhcp <nic>` 切回 DHCP；`ip <nic> <addr>/<prefix> ...` 设静态。
+fn shell_ip(arg: &str) {
+    if arg.is_empty() {
+        shell_net();
+        return;
+    }
+    let mut it = arg.split_whitespace();
+    let first = it.next().unwrap_or("");
+    if first == "dhcp" {
+        let nic = it.next().and_then(parse_dec).unwrap_or(0);
+        if morion::net::use_dhcp(nic) {
+            print("ip: nic");
+            print_u64(nic);
+            println(" switched back to DHCP");
+        } else {
+            println("ip: switch to DHCP failed (link down / no such nic)");
+        }
+        return;
+    }
+    let nic = match parse_dec(first) {
+        Some(n) => n,
+        None => {
+            println("usage: ip | ip dhcp <nic> | ip <nic> <addr>/<prefix> [gw <gw>] [dns <dns>]");
+            return;
+        }
+    };
+    let (addr, prefix) = match it.next().and_then(parse_cidr) {
+        Some(v) => v,
+        None => {
+            println("ip: expected <addr>/<prefix>, e.g. ip 0 192.168.11.4/24 gw 192.168.11.1");
+            return;
+        }
+    };
+    let mut gw = [0u8; 4];
+    let mut dns = [0u8; 4];
+    while let Some(k) = it.next() {
+        let v = match it.next().and_then(morion::net::parse_ipv4) {
+            Some(v) => v,
+            None => {
+                println("ip: expected an IPv4 address after gw/dns");
+                return;
+            }
+        };
+        match k {
+            "gw" => gw = v,
+            "dns" => dns = v,
+            _ => {
+                println("ip: unknown option (only gw / dns)");
+                return;
+            }
+        }
+    }
+    if morion::net::set_static(nic, addr, prefix, gw, dns) {
+        print("ip: static address applied on nic");
+        print_u64(nic);
+        println("  (run `net` to verify, then `ping <gw>`)");
+    } else {
+        println("ip: set static failed (link down / no such nic / bad prefix)");
+    }
+}
+
+/// `addr/prefix` → (IPv4, 前缀长度)。
+fn parse_cidr(s: &str) -> Option<([u8; 4], u8)> {
+    let (a, p) = s.split_once('/')?;
+    let addr = morion::net::parse_ipv4(a)?;
+    let prefix = parse_dec(p)?;
+    if prefix == 0 || prefix > 32 {
+        return None;
+    }
+    Some((addr, prefix as u8))
+}
+
+/// 文件系统种类 → 提供该文件系统的服务域 (手动挂载时用)。
+fn vol_kind_domain(kind: u32) -> Option<u64> {
+    match kind {
+        VOL_KIND_FAT => Some(morion::vfs::FAT32_DOMAIN),
+        VOL_KIND_EXFAT => Some(morion::vfs::EXFAT_DOMAIN),
+        VOL_KIND_MFS => Some(morion::vfs::MFS_DOMAIN),
+        VOL_KIND_EXT2 => Some(morion::vfs::EXT2_DOMAIN),
+        VOL_KIND_ISO => Some(morion::vfs::ISO9660_DOMAIN),
+        _ => None,
+    }
+}
+
+fn vol_kind_name(kind: u32) -> &'static str {
+    match kind {
+        VOL_KIND_FAT => "fat32",
+        VOL_KIND_EXFAT => "exfat",
+        VOL_KIND_MFS => "mfs",
+        VOL_KIND_EXT2 => "ext2",
+        VOL_KIND_ISO => "iso9660",
+        _ => "unknown",
+    }
+}
+
+/// `mount` — 无参数列出挂载表 + 卷表；`mount <vol> [path]` 手动挂载指定卷。
+///
+/// 自动挂载照旧在启动时进行；这条命令用于自动挂载失败、或想把某个卷挂到别处时，
+/// 例如 `mount 5 /data`。不指定路径时沿用自动命名 `/usb<卷号>`。
+/// 卷号 → 盘符（0=C:, 1=D:, … 23=Z:）。超过 23 个卷返回 `None`。
+fn vol_drive_char(vol: u64) -> Option<u8> {
+    if vol < 24 {
+        Some(b'C' + vol as u8)
+    } else {
+        None
+    }
+}
+
+/// 打印 `C:` 这样的两字符盘符（超出范围打印 `--`）。
+fn print_drive(vol: u64) {
+    let mut b = *b"--";
+    if let Some(c) = vol_drive_char(vol) {
+        b[0] = c;
+    }
+    b[1] = b':';
+    print(unsafe { core::str::from_utf8_unchecked(&b) });
+}
+
+/// `mount`/`umount` 的卷参数：十进制卷号，或盘符 `C:`…`Z:`。
+fn parse_vol_or_drive(s: &str) -> Option<u64> {
+    if let Some(v) = parse_dec(s) {
+        return Some(v);
+    }
+    let b = s.as_bytes();
+    if b.len() == 2 && b[1] == b':' && (b'C'..=b'Z').contains(&b[0]) {
+        return Some((b[0] - b'C') as u64);
+    }
+    None
+}
+
+/// 盘符当前实际挂载点（`mount C: /data` 之后 `C:` 就指向 `/data`）。
+static mut DRIVE_AT: [[u8; 64]; 24] = [[0; 64]; 24];
+static mut DRIVE_AT_LEN: [u8; 24] = [0; 24];
+
+fn set_drive_at(vol: u64, path: &str) {
+    if vol >= 24 {
+        return;
+    }
+    let v = vol as usize;
+    let mut n = 0usize;
+    if path.is_empty() {
+        let mut digits = [0u8; 20];
+        let mut dn = 0usize;
+        let mut x = vol;
+        loop {
+            digits[dn] = b'0' + (x % 10) as u8;
+            dn += 1;
+            x /= 10;
+            if x == 0 {
+                break;
+            }
+        }
+        for &c in b"/usb" {
+            unsafe { DRIVE_AT[v][n] = c };
+            n += 1;
+        }
+        while dn > 0 {
+            dn -= 1;
+            unsafe { DRIVE_AT[v][n] = digits[dn] };
+            n += 1;
+        }
+    } else {
+        for &c in path.as_bytes() {
+            if n >= 64 {
+                break;
+            }
+            unsafe { DRIVE_AT[v][n] = c };
+            n += 1;
+        }
+    }
+    unsafe {
+        DRIVE_AT_LEN[v] = n as u8;
+    }
+}
+
+fn clear_drive_at(vol: u64) {
+    if vol < 24 {
+        unsafe {
+            DRIVE_AT_LEN[vol as usize] = 0;
+        }
+    }
+}
+
+fn clear_drive_path(path: &str) {
+    let mut i = 0usize;
+    while i < 24 {
+        let n = unsafe { DRIVE_AT_LEN[i] as usize };
+        if n == path.len() && unsafe { &DRIVE_AT[i][..n] } == path.as_bytes() {
+            unsafe {
+                DRIVE_AT_LEN[i] = 0;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn drive_at(vol: u64) -> Option<&'static str> {
+    if vol >= 24 {
+        return None;
+    }
+    let n = unsafe { DRIVE_AT_LEN[vol as usize] as usize };
+    if n == 0 {
+        None
+    } else {
+        Some(unsafe { core::str::from_utf8_unchecked(&DRIVE_AT[vol as usize][..n]) })
+    }
+}
+
+/// 把 `C:` / `C:/dir` 转成当前挂载点（默认 `/usb0`）下的路径。
+fn drive_alias(s: &str) -> Option<&'static str> {
+    const BUF_LEN: usize = 192;
+    static mut BUF: [u8; BUF_LEN] = [0; BUF_LEN];
+    let b = s.as_bytes();
+    if b.len() < 2 || b[1] != b':' || !(b'C'..=b'Z').contains(&b[0]) {
+        return None;
+    }
+    let vol = (b[0] - b'C') as u64;
+    let rest = &s[2..];
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let mut n = 0usize;
+    let put = |buf: &mut [u8; BUF_LEN], n: &mut usize, bytes: &[u8]| -> bool {
+        if *n + bytes.len() > BUF_LEN {
+            return false;
+        }
+        buf[*n..*n + bytes.len()].copy_from_slice(bytes);
+        *n += bytes.len();
+        true
+    };
+    if let Some(base) = drive_at(vol) {
+        if !put(buf, &mut n, base.as_bytes()) {
+            return None;
+        }
+    } else {
+        if !put(buf, &mut n, b"/usb") {
+            return None;
+        }
+        let mut digits = [0u8; 20];
+        let mut dn = 0usize;
+        let mut v = vol;
+        loop {
+            digits[dn] = b'0' + (v % 10) as u8;
+            dn += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        while dn > 0 {
+            dn -= 1;
+            if !put(buf, &mut n, &digits[dn..dn + 1]) {
+                return None;
+            }
+        }
+    }
+    if !rest.is_empty() {
+        if !rest.starts_with('/') && !put(buf, &mut n, b"/") {
+            return None;
+        }
+        if !put(buf, &mut n, rest.as_bytes()) {
+            return None;
+        }
+    }
+    Some(unsafe { core::str::from_utf8_unchecked(&buf[..n]) })
+}
+
+fn shell_mount(arg: &str) {
+    if arg.is_empty() {
+        let _ = morion::vfs::mount_dump();
+        // 再把卷表打出来，便于挑卷号手动挂。
+        let n = block_list_volumes(morion::vfs::SHELL_RESULT_BUF as *mut u8, VOL_MAX as u32);
+        if n == 0 || n == u64::MAX {
+            println("volumes: (volume table unavailable)");
+            return;
+        }
+        println("volumes (id kind sectors -> default mount):");
+        let mut i = 0usize;
+        while i < n as usize {
+            let d = vol_desc(morion::vfs::SHELL_RESULT_BUF as *const u8, i);
+            print("  ");
+            print_drive(d.id as u64);
+            print(" id=");
+            print_u64(d.id as u64);
+            print(" ");
+            print(vol_kind_name(d.kind));
+            print(" ");
+            print_u64(d.sectors as u64);
+            print(" sectors  -> /usb");
+            print_u64(d.id as u64);
+            println("");
+            i += 1;
+        }
+        println("hint: mount <vol|C:> [path]   e.g. mount 5 /data  |  mount C: /data");
+        return;
+    }
+    let mut it = arg.split_whitespace();
+    let vol = match it.next().and_then(parse_vol_or_drive) {
+        Some(v) => v,
+        None => {
+            println("usage: mount <vol|C:> [path]");
+            return;
+        }
+    };
+    let path = it.next().unwrap_or("");
+    // 从卷表里确认卷存在并找到它属于哪个文件服务。
+    let n = block_list_volumes(morion::vfs::SHELL_RESULT_BUF as *mut u8, VOL_MAX as u32);
+    if n == 0 || n == u64::MAX {
+        println("mount: volume table unavailable");
+        return;
+    }
+    let mut kind = VOL_KIND_UNKNOWN;
+    let mut found = false;
+    let mut i = 0usize;
+    while i < n as usize {
+        let d = vol_desc(morion::vfs::SHELL_RESULT_BUF as *const u8, i);
+        if d.id as u64 == vol {
+            kind = d.kind;
+            found = true;
+        }
+        i += 1;
+    }
+    if !found {
+        print("mount: no such volume ");
+        print_u64(vol);
+        println(" (see `mount` for the table)");
+        return;
+    }
+    let domain = match vol_kind_domain(kind) {
+        Some(d) => d,
+        None => {
+            print("mount: volume ");
+            print_u64(vol);
+            println(" has no known filesystem (format it first)");
+            return;
+        }
+    };
+    let slot = morion::vfs::mount_vol_at(domain, vol, path);
+    if slot != u64::MAX {
+        print("mount: volume ");
+        print_u64(vol);
+        print(" (");
+        print(vol_kind_name(kind));
+        print(") -> ");
+        if path.is_empty() {
+            print("/usb");
+            print_u64(vol);
+        } else {
+            print(path);
+        }
+        print("  slot ");
+        print_u64(slot);
+        println("");
+        // 记住盘符当前挂在哪里：之后 `ls C:` / `cd C:` 会跟到这个挂载点。
+        set_drive_at(vol, path);
+    } else {
+        print("mount: failed for volume ");
+        print_u64(vol);
+        println(" (path already used by another volume, or service refused)");
+    }
+}
+
+/// `umount <path>` — 卸载手动/自动挂上的路径。
+fn shell_umount(arg: &str) {
+    if arg.is_empty() {
+        println("usage: umount <path>");
+        return;
+    }
+    let letter_vol = parse_vol_or_drive(arg);
+    let arg = match drive_alias(arg) {
+        Some(p) => p,
+        None => arg,
+    };
+    if morion::vfs::umount(arg) == 1 {
+        if let Some(v) = letter_vol {
+            clear_drive_at(v);
+        }
+        clear_drive_path(arg);
+        print("umount: ");
+        print(arg);
+        println(" removed");
+    } else {
+        print("umount: ");
+        print(arg);
+        println(" not mounted (or refused)");
     }
 }
 
@@ -2553,6 +2973,10 @@ fn shell_ls(st: &ShellState, arg: &str) {
         None => (false, arg),
     };
     let arg = if rest.is_empty() { "." } else { rest };
+    let arg = match drive_alias(arg) {
+        Some(p) => p,
+        None => arg,
+    };
     let path = match resolve_in_cwd(st.cwd_str(), arg) {
         Some(p) => p,
         None => {
@@ -3669,6 +4093,10 @@ fn shell_cat(st: &ShellState, arg: &str) {
 
 /// `cd [path]` — 切换工作目录 (须为已存在目录); 无参数回到根目录。
 fn shell_cd(st: &mut ShellState, arg: &str) {
+    let arg = match drive_alias(arg) {
+        Some(p) => p,
+        None => arg,
+    };
     let path = match resolve_in_cwd(st.cwd_str(), arg) {
         Some(p) => p,
         None => {

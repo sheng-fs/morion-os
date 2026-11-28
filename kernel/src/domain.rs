@@ -37,7 +37,7 @@ pub struct Domain {
 static DOMAINS: Mutex<Vec<Option<Domain>>> = Mutex::new(Vec::new());
 
 /// 引导期域数: 域 id `0..BOOT_DOMAINS` 是引导期建的长期服务域
-/// (sender/receiver/pager/echo/kbd/block/fat32/app/shell/mount/tmpfs/mfs/ext2/exfat/init/gfx_srv/net_srv/virtio_blk_srv/ahci_srv/xhci_srv/iso9660_srv/netstack_srv/e1000e_srv/httpd_srv/e1000_srv/wifi_srv/r8169_srv/hda_srv/devmgr_srv)。
+/// (sender/receiver/pager/echo/kbd/block/fat32/app/shell/mount/tmpfs/mfs/ext2/exfat/init/gfx_srv/net_srv/virtio_blk_srv/ahci_srv/xhci_srv/iso9660_srv/netstack_srv/e1000e_srv/httpd_srv/e1000_srv/wifi_srv/r8169_srv/hda_srv/devmgr_srv/input_srv)。
 ///
 /// 它们的槽位**始终被占用**, 所以 `slot_for` 永远不会把运行时新域分配到这些 id 上 ——
 /// 「id < `BOOT_DOMAINS` 即引导域」是一条稳定不变量。这些域**永不自动销毁** (退出即回收
@@ -46,7 +46,7 @@ static DOMAINS: Mutex<Vec<Option<Domain>>> = Mutex::new(Vec::new());
 /// 注意「永不自动销毁」不等于「实例永不退出」: 白名单域里的任务退出后域还留着 (槽位
 /// 仍占用), 由监督者 [`crate::syscall`] 的 `SYS_SPAWN_ELF_AT` 用 [`reset`] 原地重启
 /// (E3c) —— 见 `user/srv/src/init.rs`。
-pub const BOOT_DOMAINS: u64 = 29;
+pub const BOOT_DOMAINS: u64 = 30;
 
 /// 该域是否是引导期服务域 (白名单: 退出时不自动销毁)。
 pub fn is_boot(id: u64) -> bool {
@@ -55,6 +55,32 @@ pub fn is_boot(id: u64) -> bool {
 
 /// 待回收域队列 (退出即回收的**延迟**机制, 见 `request_destroy`)。
 static PENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// 服务自报「我的硬件/卷不存在」的标记 (按域 id)。
+///
+/// 文件/设备服务在没有对应硬件时调 `SYS_MARK_ABSENT`；`init` 巡检到任务退出后
+/// 先查这个标记，命中就**不再重启**（打印一次 `hardware absent - disabled`）。
+/// 这样拔掉/没有的硬件不会让服务反复加载、把启动日志刷爆。
+static ABSENT: Mutex<[bool; 64]> = Mutex::new([false; 64]);
+
+/// 标记该域「硬件不存在」。
+pub fn mark_absent(id: u64) {
+    if (id as usize) < 64 {
+        ABSENT.lock()[id as usize] = true;
+    }
+}
+
+/// 该域是否自报过「硬件不存在」。
+pub fn is_absent(id: u64) -> bool {
+    (id as usize) < 64 && ABSENT.lock()[id as usize]
+}
+
+/// 清掉标记（原地重启时允许服务重新探测一次）。
+fn clear_absent(id: u64) {
+    if (id as usize) < 64 {
+        ABSENT.lock()[id as usize] = false;
+    }
+}
 
 /// 为新域挑一个槽位: 优先复用已销毁的空槽, 否则在表尾追加。
 ///
@@ -159,6 +185,8 @@ pub fn destroy(id: u64) -> bool {
 ///
 /// 返回 `false` = 该域不存在。
 pub fn reset(id: u64) -> bool {
+    // 原地重启 = 重新探测一次硬件；清掉上一次的“硬件不存在”标记。
+    clear_absent(id);
     // 先回收该域的 DMA 池分配: 之后 `free_user_space` 会遍历整棵用户页表,
     // DMA 帧不走引用计数, 若留到那时会被当成"本域独占帧"重复释放。
     crate::memory::dma::release_domain(id);

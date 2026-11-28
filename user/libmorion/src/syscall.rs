@@ -71,6 +71,10 @@ pub const SYS_FRAME_FREE: u64 = 40;
 pub const SYS_SPAWN_ELF_AT: u64 = 41;
 /// 该域是否还有存活任务: `(域 id)` → 1 / 0。
 pub const SYS_DOMAIN_ALIVE: u64 = 42;
+/// 自报「本服务的硬件/卷不存在」：`init` 之后不再重启本域。返回 1。
+pub const SYS_MARK_ABSENT: u64 = 77;
+/// 查询某域是否自报过「硬件不存在」：`rdi = 域 id` → 1/0。
+pub const SYS_DOMAIN_ABSENT: u64 = 78;
 /// 用**引导模块内存镜像**在指定域原地重启 (E3c 后续): `(域 id)` → 域 id / `u64::MAX`。
 ///
 /// 镜像不走用户态: 内核按域号去引导模块表里取自己那一份 (见内核 `bootinfo::ServiceModule`),
@@ -145,6 +149,8 @@ pub const SYS_DEVICE_ENUM: u64 = 73;
 pub const SYS_DMA_ALLOC: u64 = 74;
 /// 释放本域经 [`SYS_DMA_ALLOC`] 得到的缓冲: `a1` = vaddr, 成功返回 1, 失败 0。
 pub const SYS_DMA_FREE: u64 = 75;
+/// 可被 Ctrl+C 中止的同步调用（交互式 shell 专用）: 参数同 [`SYS_CALL`]。
+pub const SYS_CALL_CANCELABLE: u64 = 76;
 /// 读一台 PCI 设备记录 (Phase 0 / P0.3): `a1` = 索引、`a2` = 缓冲 (3 个 u64)。
 pub const SYS_PCI_INFO: u64 = 60;
 /// 查询本域可用设备 (D1b): `a1` = 设备选择 (`u64::MAX` = 本域设备), 返回打包的
@@ -262,8 +268,26 @@ pub fn sys_try_recv(buf: *mut u8) -> u64 {
     unsafe { syscall(SYS_TRY_RECV, buf as u64, 0, 0) }
 }
 
+/// 本域是否**交互式**（由 shell 置位）。为 true 时所有同步调用改用
+/// `SYS_CALL_CANCELABLE`，用户在等待卡住的服务时按 Ctrl+C 可以中止。
+static mut INTERACTIVE: bool = false;
+
+/// 把本域标记为交互式（只应由 `shell` 在启动时调用一次）。
+pub fn set_interactive(on: bool) {
+    unsafe { INTERACTIVE = on };
+}
+
+fn interactive() -> bool {
+    unsafe { INTERACTIVE }
+}
+
 pub fn sys_call(to: u64, tag: u64) -> u64 {
-    unsafe { syscall(SYS_CALL, to, tag, 0) }
+    let n = if interactive() {
+        SYS_CALL_CANCELABLE
+    } else {
+        SYS_CALL
+    };
+    unsafe { syscall(n, to, tag, 0) }
 }
 
 /// 同步调用带 payload 的消息, 返回回复 tag。
@@ -271,7 +295,12 @@ pub fn sys_call_payload(to: u64, tag: u64, payload: &[u8]) -> u64 {
     let mut buf = [0u8; PAYLOAD_LEN];
     let n = payload.len().min(PAYLOAD_LEN);
     buf[..n].copy_from_slice(&payload[..n]);
-    unsafe { syscall(SYS_CALL, to, tag, buf.as_ptr() as u64) }
+    let call = if interactive() {
+        SYS_CALL_CANCELABLE
+    } else {
+        SYS_CALL
+    };
+    unsafe { syscall(call, to, tag, buf.as_ptr() as u64) }
 }
 
 pub fn sys_reply(tag: u64) -> u64 {
@@ -454,6 +483,16 @@ pub fn sys_domain_alive(domain: u64) -> u64 {
     unsafe { syscall(SYS_DOMAIN_ALIVE, domain, 0, 0) }
 }
 
+/// 自报「本服务的硬件/卷不存在」：init 之后不再重启本域。
+pub fn sys_mark_absent() -> u64 {
+    unsafe { syscall(SYS_MARK_ABSENT, 0, 0, 0) }
+}
+
+/// 查询某域是否自报过「硬件不存在」。
+pub fn sys_domain_absent(domain: u64) -> u64 {
+    unsafe { syscall(SYS_DOMAIN_ABSENT, domain, 0, 0) }
+}
+
 /// 用**引导模块内存镜像**在指定域原地重启, 成功返回该域 id (失败 `u64::MAX`)。
 ///
 /// 镜像由内核按域号从引导模块表取, 不依赖磁盘 —— 文件服务 (fat32_srv / mfs_srv) 自己
@@ -494,9 +533,6 @@ pub fn sys_fb_takeover() -> u64 {
 }
 
 /// 显示是否已交用户态 (`gfx_srv` 接管过帧缓冲)。
-///
-/// `print` 的屏幕镜像 ([`screen_mirror_on`]) 必须先问这一句: 没接管时内核终端根本不写屏,
-/// 镜像只会白等一次 `SYS_CALL`。
 pub fn sys_console_ready() -> bool {
     unsafe { syscall(SYS_CONSOLE_READY, 0, 0, 0) == 1 }
 }
@@ -850,27 +886,9 @@ impl<T> StaticCell<T> {
 static PRINT_BUF: StaticCell<[u8; 256]> = StaticCell::new([0; 256]);
 static PRINT_LEN: StaticCell<usize> = StaticCell::new(0);
 
-/// 本进程是否把打印**镜像**一份到用户态屏幕控制台 (`gfx_srv`)。
-///
-/// 只有需要上屏的程序 (目前是 shell) 显式打开 —— 每提交一行都要多一次 `SYS_CALL` 往返,
-/// 让自测那种成千上万条的路径去付这个代价不划算。
-static SCREEN_MIRROR: StaticCell<bool> = StaticCell::new(false);
-
-/// 打开屏幕镜像 (幂等)。
-///
-/// **前提**: 帧缓冲已交用户态 ([`sys_console_ready`]) 且 `gfx_srv` 活着 —— 镜像走 `SYS_CALL`,
-/// 目标域若没有活任务, 调用方会一直等回复。
-pub fn screen_mirror_on() {
-    *SCREEN_MIRROR.borrow_mut() = true;
-}
-
-/// 打印的唯一出口: 内核终端 (经 `SYS_PUTS`, 内核顺带写 COM1) —— 开了镜像再送一份给屏幕控制台。
+/// 打印的唯一出口: 内核终端 (经 `SYS_PUTS`, 内核顺带写 COM1)。
 fn sink(s: &str) {
     sys_puts(s);
-    if *SCREEN_MIRROR.borrow_mut() {
-        // 服务端逐像素回读校验; 失败也不影响串口这条主路, 故忽略返回值。
-        crate::gfx::print(s);
-    }
 }
 
 /// 把字符串追加到行缓冲 (缓冲满时先提交当前行, 再继续写入)。

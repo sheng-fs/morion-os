@@ -75,7 +75,11 @@ pub struct DeviceGrant {
     pub msix_msg_addr: u32,
     /// 页大小（恒 4096）。
     pub page_size: u32,
-    pub _reserved: u32,
+    /// 设备 PCI 位置（同一 bus/dev 的不同 func 可能是同一 USB4 路由器的多个 xHCI）。
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub _reserved: u8,
     /// MSI-X **表所在 BAR** 映射到本域的虚拟地址（表在该 BAR 的 `msix_table_offset` 处）。
     /// 0 = 未映射；表与设备 BAR 同根时等于 `bar_vaddr`。
     pub msix_table_vaddr: u64,

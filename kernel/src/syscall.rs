@@ -244,6 +244,22 @@ pub const SYS_DMA_ALLOC: u64 = 74;
 /// 只允许释放本域登记过的地址。域销毁 / 原地重启时内核也会自动回收
 /// （[`crate::memory::dma::release_domain`]）。实现在 [`crate::memory::dma::syscall_free`]。
 pub const SYS_DMA_FREE: u64 = 75;
+/// **可被 Ctrl+C 中止**的同步调用（交互式 shell 专用）: 参数与 `SYS_CALL(12)` 相同。
+///
+/// 等待回复期间若键队列里出现 `0x03`，调用立即按失败返回（tag = `u64::MAX`），
+/// 并把 `0x03` 还回队列让行编辑器显示 `^C`。服务迟到的回复会在下一次向同一目标域
+/// 调用前被丢弃，避免请求/回复错位。见 [`crate::ipc::call_cancellable`]。
+///
+/// 普通服务之间的调用**不要**用它：否则任意一次按键都可能打断驱动的帧收发。
+pub const SYS_CALL_CANCELABLE: u64 = 76;
+/// 服务自报「我的硬件/卷不存在」：标记**当前域**，返回 1。无能力要求。
+///
+/// `init` 在任务退出后先查这个标记；命中就不再重启该服务（打印一次
+/// `hardware absent - disabled`）。用于"没插对应硬件/卷"的文件与设备服务，
+/// 避免反复加载、刷爆启动日志。
+pub const SYS_MARK_ABSENT: u64 = 77;
+/// 查询某域是否自报过「硬件不存在」：`rdi = 域 id` → 1/0。无能力要求。
+pub const SYS_DOMAIN_ABSENT: u64 = 78;
 
 /// 帧缓冲几何 (`SYS_FB_INFO` 写回用户的布局, 与用户态 `morion::syscall::FbInfo` 严格对应)。
 #[repr(C)]
@@ -655,6 +671,11 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             // 失败 (无 SendTo 能力) 时返回 u64::MAX。
             let payload = read_user_payload(a3);
             crate::ipc::call(a1, a2, &payload).tag
+        }
+        SYS_CALL_CANCELABLE => {
+            // 交互式调用: 与 SYS_CALL 相同, 但等待期间按 Ctrl+C 可中止。
+            let payload = read_user_payload(a3);
+            crate::ipc::call_cancellable(a1, a2, &payload).tag
         }
         SYS_REPLY => {
             // 回复当前任务最近 `receive` 到的调用者, tag 为 `a1`。
@@ -1175,6 +1196,11 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             // 该域是否**还有存活任务** (监督者巡检原语)。
             (crate::domain::is_alive(a1) && crate::scheduler::live_tasks(a1) > 0) as u64
         }
+        SYS_MARK_ABSENT => {
+            crate::domain::mark_absent(crate::scheduler::current_domain());
+            1
+        }
+        SYS_DOMAIN_ABSENT => crate::domain::is_absent(a1) as u64,
         SYS_EXIT => crate::scheduler::exit_current(),
         SYS_DOMAIN_DESTROY => {
             // 「谁加载谁负责」: 既要能造进程 (Spawn), 又要是它的分页器 (= 加载它的域)。

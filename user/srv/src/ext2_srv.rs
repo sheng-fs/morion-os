@@ -1333,7 +1333,10 @@ pub fn run() {
         EXT2_CUR_VOL = EXT2_VOL;
     }
     if !ext2_mount() {
-        println("ext2: mount FAILED (not a valid ext2 volume)");
+        // 真机上没有 ext2 卷是正常配置（根在 MFS / ESP）。自报「硬件不存在」，
+        // init 之后不再重启本服务，也不再把它计入 rapid-failure 预算。
+        println("ext2: no valid ext2 volume - service disabled");
+        sys_mark_absent();
         return;
     }
 

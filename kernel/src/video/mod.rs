@@ -392,7 +392,8 @@ unsafe fn draw_line_from(bytes: &[u8], start: usize, y: u32) {
 
 /// 光标高度 (像素)。画在字符**下方** (`CHAR_HEIGHT` 之后), 正好落进
 /// `LINE_HEIGHT = CHAR_HEIGHT + 4` 留出的间隙里, 不会压到下一行。
-const CURSOR_H: u32 = 2;
+/// 字号放大到 16x32 后光标的 2 px 显得太细，同步加倍。
+const CURSOR_H: u32 = 4;
 
 /// 已画出的光标位置 `(x, y)`; `None` = 当前没有光标。
 static mut CURSOR_AT: Option<(u32, u32)> = None;
@@ -941,6 +942,17 @@ pub fn print_logo() {
     let guard = PRINT_LOCK.lock();
 
     let cols = max_cols();
+    let rows = unsafe { ((FB.height() - MARGIN) / LINE_HEIGHT) as usize };
+    // 字号 2x 后 LOGO（25 行）在 800p 屏上放不下：放不下就退化成一行字标，
+    // 不能让用户只看到被裁掉一半的烟团。
+    if rows < logo::LOGO.len() + 2 {
+        drop(guard);
+        if was_enabled {
+            x86_64::instructions::interrupts::enable();
+        }
+        println("MorionOS - microkernel bring-up (logo omitted: small console)");
+        return;
+    }
     let indent = if cols > logo::WIDTH {
         (cols - logo::WIDTH) / 2
     } else {

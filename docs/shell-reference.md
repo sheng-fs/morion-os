@@ -76,6 +76,11 @@ shell: type 'help' for commands
 | `part.del` | `part.del <nsid> <index>` | 删分区项（**不动数据**；删完最后一个则整张表清空） |
 | `part.wipe` | `part.wipe <nsid>` | 清空分区表，盘回到「无分区表」 |
 | `part.reload` | `part.reload` | 重读分区表（重建并打印卷表） |
+| `mount` | `mount [vol\|C:] [path]` | 不带参数时列出挂载表与卷表；带卷号/盘符时手动挂载（默认 `/usb<vol>`，也可指定路径）。盘符只是会话别名 |
+| `umount` | `umount <path\|C:>` | 卸载指定挂载点；按盘符卸载时同时清掉该盘符的会话映射 |
+| `drives` | `drives` | 列出卷表与盘符别名（`C:` = vol 0、`D:` = vol 1 …），并显示每个卷的默认挂载点 |
+| `dhcp` | `dhcp [nic]` | 对指定网卡发起 DHCP 续租（省略 `nic` 时用默认网卡），等待约 2 s 后打印最终租约 |
+| `ip` | `ip dhcp <nic>` \| `ip <nic> <addr>/<prefix> [gw A] [dns B]` | 切回 DHCP，或配置静态 IPv4 地址/网关/DNS |
 | `clear` | `clear` | 清屏并复位历史/光标/回滚状态 |
 | `poweroff` / `halt` / `shutdown` | `poweroff` | ACPI S5 软关机（`SYS_POWEROFF(61)`；需 `Capability::Spawn`）。固件不接受 S5 时打印失败并停机 |
 | `reboot` | `reboot` | 硬重启（`SYS_REBOOT(62)`；i8042 `0xFE` → `0xCF9` → 三重故障兜底） |
@@ -106,6 +111,11 @@ commands:
   dev.info <n>   show one authorized device by index
   pkg <sub>      package manager (build/install/list/rollback/switch/activate/gc)
   dmesg [-d ms] [-a] [-g pat] [path]  console log; slow per-line by default (-d ms = delay, -a = full speed, -g pat = only lines containing pat), path = write to file
+  mount [vol|C:] [path]  list mounts/volumes, or mount a volume by hand
+  umount <path|C:>  unmount a path (drive letters clear their session alias)
+  drives         volume table with drive-letter aliases (C: = vol 0, …)
+  dhcp [nic]     renew DHCP on a NIC, then print the lease
+  ip dhcp <nic> | ip <nic> <addr>/<prefix> [gw A] [dns B]  DHCP / static IPv4
   cd [path]      change directory (default: /)
   mkdir <path>   create directory
   touch <file>   create empty file
@@ -137,10 +147,20 @@ commands:
   clear          clear screen
   poweroff       power off the machine (ACPI S5; alias: halt/shutdown)
   reboot         reset and restart the machine
-  (Ctrl+C: cancel the current input line, or abort a long dump like dmesg)
+  (Ctrl+C: cancel the current input line, abort a long dump like dmesg,
+           or give up waiting on a stuck service and return to the prompt)
   (mounts: / = fat32, /tmp = tmpfs, /mfs = MorionFS, /ext2 = ext2 ro, /usb = exFAT)
   (extra volumes auto-mounted as /usb<N>, N = volume id in the boot volume list)
 ```
+
+### 盘符与挂载点
+
+- **真实路径只有挂载点**：`/`、`/usbN`、`/data` 等。脚本、服务、日志都用这些路径。
+- **盘符是会话别名**：`C:` = 卷 0、`D:` = 卷 1 …… `Z:` = 卷 23；不写盘、不跨启动保证。
+  插拔或枚举顺序变化后，同一个盘符可能指向别的卷。
+- `mount C: /data` 之后，`C:` 跟随实际挂载点（`ls C:` 列 `/data`）；
+  `umount C:` 或 `umount /data` 会清掉这层映射。
+- 需要长期稳定的引用，请用挂载路径（或后续的 `/mnt/<卷标>`），不要用盘符。
 
 ---
 

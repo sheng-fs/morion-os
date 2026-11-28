@@ -221,9 +221,7 @@ struct Nic {
 }
 
 fn idle() -> ! {
-    loop {
-        sys_sleep(500);
-    }
+    crate::common::idle_serving()
 }
 
 /// 从 IDR0..IDR5 读 MAC（复位后仍由硬件按 EEPROM/OTP 装载）。

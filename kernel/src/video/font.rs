@@ -386,8 +386,14 @@ pub const FONT: [[u8; 16]; 95] = [
     ],
 ];
 
-pub const CHAR_WIDTH: u32 = 8;
-pub const CHAR_HEIGHT: u32 = 16;
+/// 字模放大倍数（1 = 原始 8x16；2 = 屏幕上 16x32）。
+///
+/// 真机 1080p 下 8x16 字太小、远看吃力，这里统一放大 2 倍。字模本身不变，
+/// 逐像素复制成 `SCALE x SCALE` 的方块，因此不会引入模糊或额外的字库依赖。
+pub const SCALE: u32 = 2;
+
+pub const CHAR_WIDTH: u32 = 8 * SCALE;
+pub const CHAR_HEIGHT: u32 = 16 * SCALE;
 
 /// 在 (x, y) 处绘制单个 ASCII 字符
 pub fn draw_char(fb: &mut Framebuffer, x: u32, y: u32, ch: u8, color: u32) {
@@ -395,11 +401,21 @@ pub fn draw_char(fb: &mut Framebuffer, x: u32, y: u32, ch: u8, color: u32) {
         return;
     }
     let glyph = &FONT[(ch - 0x20) as usize];
-    for row in 0..CHAR_HEIGHT {
+    for row in 0..16u32 {
         let bits = glyph[row as usize];
-        for col in 0..CHAR_WIDTH {
+        for col in 0..8u32 {
             if bits & (0x80 >> col) != 0 {
-                fb.pixel(x + col, y + row, color);
+                let px = x + col * SCALE;
+                let py = y + row * SCALE;
+                let mut dy = 0u32;
+                while dy < SCALE {
+                    let mut dx = 0u32;
+                    while dx < SCALE {
+                        fb.pixel(px + dx, py + dy, color);
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
             }
         }
     }

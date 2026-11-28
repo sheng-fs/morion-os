@@ -20,9 +20,7 @@ const HTTP_PORT: u16 = 80;
 const HTTP_RESP: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Length: 30\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nhello from morion-guest-httpd\n";
 
 fn idle() -> ! {
-    loop {
-        sys_sleep(500);
-    }
+    crate::common::idle_serving()
 }
 
 /// 域 23 — httpd_srv 入口。

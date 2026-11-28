@@ -107,9 +107,7 @@ struct Ahci {
 
 /// 永不返回的保活循环（无设备 / 初始化失败时用）。
 fn idle() -> ! {
-    loop {
-        sys_sleep(500);
-    }
+    crate::common::idle_serving()
 }
 
 /// 在 HBA 的已实现端口里挑第一个"在位且是 ATA 盘"的端口。

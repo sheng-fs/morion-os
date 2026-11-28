@@ -73,7 +73,11 @@ OUT_DIR       ?= $(if $(SAFE),build/safe,$(if $(INSTALL),build/install,$(if $(NO
 # make 看不出差异, 换变体时会直接复用上次变体的 ELF (实测: SAFE 镜像里带着 NOGUI 的
 # shell, 屏幕镜像被关掉, 启动后屏幕只剩一片深色, 看起来就是"黑屏死机")。
 # 把标志写进文件并作为 kernel / boot / 服务的依赖: 只有标志真的变了才触发重建。
-VARIANT_FLAGS := $(OUT_DIR)/.variant
+#
+# ⚠️ 这个标志必须放在**所有变体共用**的位置, 不能放在各自 OUT_DIR 里 —— 否则从 SAFE 切回
+# 普通构建时, `build/safe/.variant` 变了而 `build/.variant` 没变, 普通构建会直接复用上次
+# SAFE 产出的内核 (实测: 普通 ISO 的 uname 报 `0.4.0-safe`)。
+VARIANT_FLAGS := build/.variant-active
 .PHONY: FORCE
 FORCE:
 $(VARIANT_FLAGS): FORCE
@@ -89,7 +93,7 @@ BOOT_EFI      := $(OUT_DIR)/boot/morion-boot.efi
 # 用户态系统服务 (E2b): 每个服务都是**独立程序** (独立 crate bin → 独立 ELF)。
 # E3b 起它们**不再嵌进内核**: 由 UEFI 引导器从 ESP 的 EFI/morion/services/ 读入内存,
 # 经 BootInfo 模块表交给内核按固定域号加载 —— 故内核不依赖 $(SRV_ELFS), 只有 ISO 需要。
-SRV_NAMES     := sender receiver pager echo kbd block_srv fat32_srv app shell mount_srv tmpfs_srv mfs_srv ext2_srv exfat_srv init gfx_srv net_srv virtio_blk_srv ahci_srv xhci_srv iso9660_srv netstack_srv e1000e_srv httpd_srv e1000_srv wifi_srv r8169_srv hda_srv devmgr_srv
+SRV_NAMES     := sender receiver pager echo kbd block_srv fat32_srv app shell mount_srv tmpfs_srv mfs_srv ext2_srv exfat_srv init gfx_srv net_srv virtio_blk_srv ahci_srv xhci_srv iso9660_srv netstack_srv e1000e_srv httpd_srv e1000_srv wifi_srv r8169_srv hda_srv devmgr_srv input_srv
 SRV_DIR       := $(OUT_DIR)/user/srv
 SRV_ELFS      := $(addprefix $(SRV_DIR)/,$(addsuffix .elf,$(SRV_NAMES)))
 SRV_STAMP     := $(SRV_DIR)/.built

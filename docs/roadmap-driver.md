@@ -123,6 +123,22 @@
   shell `dev.claim 0 kbd` 被拒；`dev.rescan` 0 新增；`dev.events` 5 条 added；
   `init: driver manifest <id> abi=1 ok` 6 行；全量回归绿，`cap-audit caps=129 violations=0`。
 
+### IN-1 — 输入事件服务骨架（事件 + 焦点路由）✅ 已完成
+
+- **动机**：内核 64 字节键队列只是**驱动侧临时来源**，GUI 要的结构是「事件 + 焦点」——
+  图形界面是一个客户端：`POLL` 取自己的事件、`SET_FOCUS` 抢焦点，多窗口各 poll 各的。
+- **域 29 `input_srv`**：`BOOT_DOMAINS` 29→30；`InputEvent{kind,code,mods}` 4 字节事件环
+  （64 条，满时挤最老，与内核键队列语义一致）+ 修饰键位图（Shift/Ctrl/Alt）+ 焦点域
+  （默认 8 = shell）。
+- **IPC**：`INPUT_REQ_TAG`（"INPU"）+ `STATUS / SET_FOCUS / POLL / INJECT`；POLL 把事件
+  拷进调用方共享页并清空环；INJECT 是驱动将来的注入口（扫描码翻译成事件后灌入）。
+- **接线**：shell 启动时 `set_focus`（`input_srv: focus wired`）；shell/app/gfx 持
+  SendTo/MapInto（gfx 备将来窗口焦点路由）；libmorion 新增 `morion::input` 客户端
+  （共享页基址 `0xA1_0000`，按域派生）。
+- **边界**：驱动继续走内核键队列（两条路并行、可回退）；init 暂不监督本服务
+  （DRIVER_MANIFESTS 不含）；下一步 = 驱动事件翻译接线（kbd/xhci 键盘把扫描码转事件
+  经 INJECT 灌入）。
+
 ### N — 网络驱动（virtio-net，本批主线，**最先做**）
 
 选 virtio-net 的理由：QEMU 原生支持、规范简单（比真网卡少一堆寄存器）、且能顺手把
@@ -333,8 +349,97 @@
   （原误写 DWORD0），字段错位致 Address Device 回 `TRB Error(5)`；② interrupter 的 ERSTBA=0x10、
   ERDP=0x18（写反则 QEMU 置 HCE、事件环彻底静默）；③ `scsi_read_capacity` 误把 `data_pa`（物理）
   当 `data_va`（虚拟）拷数据 → 域 19 protection fault。
-- **风险（仍存，未做）**：真机 UNIT ATTENTION / 多 LUN / 热插拔（不做）；DMA 块须落在内核恒等
+- **风险（仍存，未做）**：真机 UNIT ATTENTION / 多 LUN（热插拔已由 03d 补上）；DMA 块须落在内核恒等
   映射区（< 4 GiB，与本仓库 VT-d 窗口一致）。
+
+### 03d — USB 接口层 v2：Hub 热插拔 + 连接器清点 ✅ 本轮
+
+> 目标不是再加一类设备，而是把 xHCI 从「每控制器最多 2 台、Hub 只扫一层、Hub 不可热插拔」
+> 补成可日常使用的 USB 总线层；同时把 Type-C 在 xHCI 里**可见的数据面**标出来。
+
+- **slot 池**：2 组 → 6 组（每组 devctx / EP0 / Bin / Bout / data 各 1 页），
+  内核 DMA 授权 24 → 44 页；新增 `SlotAlloc` 按位分配，拔出后组可回收复用。
+- **Hub 常驻**：Hub slot 不再扫完即丢；运行期每 20 轮轮询下游 `GET_PORT_STATUS`，
+  下游存储/键盘接入与拔出实时生效；根端口拔出会作废整棵子树并回收组。
+  同一 Hub 可同时带存储 + 键盘；嵌套 Hub 仍只扫一层（显式 `nested-hub-ignored`）。
+- **抖动保护（真机）**：下游端口连续两次读到同一 CCS 才动作；同一端口连续 6 次变化
+  后静默 200 轮（约 20 秒），根端口连续 8 次变化同样静默。一个接触不良的 Hub 口
+  不会再把 `xhci_srv` 拖进重枚举/日志风暴，从而避免 netstack 的链路调用和 shell
+  输入一起卡死。
+- **根端口枚举失败指数退避**：失败一次冷却 400 个轮询周期，连续失败翻倍到 6400；
+  基线保持「已插入」——设备不拔不再重试，冷却期内也不打日志。真机上
+  `ccs=1 → device addressed → result=other → ccs=0 → removed` 的循环曾把这个驱动
+  拖进风暴，现在只剩首次一条记录。
+- **用户栈修复（真机 `net` 卡死根因）**：用户栈 8 页（32 KiB）→ 32 页（128 KiB）。
+  `xhci_srv` 的热插拔枚举调用链（多控制器状态数组 + 描述符解析 + 2 KiB 网络帧缓冲）
+  会压穿栈底守护页；守护页分页器补不了，任务陷入「缺页→补不上→重试」的永久循环，
+  整个驱动域静默消失，客户端（netstack / shell）永远等不到 IPC 回复。现在栈溢出由
+  `#PF` 处理器直接终止任务并打印 `user stack overflow: domain=...`，不再自我循环。
+- **连接器清点**：解析 xHCI **Supported Protocol**（xECP id=2），把根端口标成
+  `usb2` / `usb3`；`census` / `hotplug` 行增加 `proto=`，`USB REPORT` 增加
+  `usb2=` / `usb3=`。QEMU 的编码与规范相反（低字节 offset、高字节 count、
+  协议版本在 d0 高字节），解析同时兼容两种。
+- **Type-C 边界（明确不做假）**：xHCI 只能给出 Type-C 连接器的 **USB 数据面**
+  （一个物理口通常对应一对 USB2/USB3 根端口）。CC 极性、Power/Data Role、PD 合约、
+  DisplayPort/USB4 Alt Mode 全在 **UCSI / PD 控制器 / EC** 里；本仓库当前没有
+  ACPI AML、I2C 或 EC 栈，QEMU 也没有 Type-C 模型，故本轮只提供连接器数据面枚举
+  与协议标注，不伪造 PD 能力。后续 `typec_srv` 应以 UCSI 邮件箱为一等后端。
+- **验证**（QEMU `qemu-xhci` + `usb-hub` + `usb-kbd`）：
+  `xhci: ctrl#0 usb2 ports=5..8` / `usb3 ports=1..4`；
+  `USB REPORT: ctrls=1 ports=8 usb2=4 usb3=4 connected=3 storage=1 hid=1 hub=1 errors=0`；
+  Hub 下游键盘 `census ... route=0x1 via=hub root=6 ... result=hid`；
+  全量回归 `SELFTEST DONE`，0 FAILED。
+- **仍不做**：嵌套 Hub、Hub 中断端点（端口变化靠轮询）、UAS、多 LUN。
+
+### 03e — USB 网络共享（手机 USB tethering）✅ QEMU 已验证
+
+> 目标：把手机插上 USB、打开「USB 网络共享」，MorionOS 直接把它当成一条普通以太链路
+> （netstack / DHCP / ping / dns / wget 全部复用，不改协议栈）。
+
+- **驱动位置**：`xhci_srv`（域 19）内新增 CDC 网络路径；不新开服务、不复制 xHCI 控制器。
+- **协议**：CDC-ECM（数据面裸以太帧）与 RNDIS（44 字节 `RNDIS_PACKET_MSG` 头）；
+  RNDIS 同时识别 `E0/01/03` 与 `02/02/ff` 两种接口封装。
+- **配置**：按配置描述符的 `bConfigurationValue` 选配置（QEMU RNDIS 是 2，不是 1）；
+  ECM 的 Bulk 对常在 alt 1，先 `SET_INTERFACE`；RNDIS 控制响应先试
+  `GET_ENCAPSULATED_RESPONSE`（QEMU），失败再退到 notify 中断 IN（多数真机）。
+- **接线**：内核 NIC 表新增 `NIC_KIND_USB`（域 19，永远占一条 down 链路）；
+  网卡配置完成后由驱动单向通知 netstack（`NET_LINK_UP_TAG`）拉起 DHCP，
+  协议栈**不再**周期性同步调用驱动探活 —— 驱动忙于热插拔枚举时，那种调用会把
+  netstack 和 shell 一起阻塞（详见 03d 的根端口退避与用户栈修复）。
+- **验证（QEMU `usb-net`，RNDIS）**：
+  `xhci: net rndis mac=52:54:0:12:34:57 iface=0/1 alt=0`；
+  `NET-DHCP bound nic=3 ip=10.0.2.15 ...`；`netstack: nic3 up (usb-tether OK)`；
+  全量回归 0 FAILED。
+- **真机用法**：手机开「USB 网络共享」→ 插 USB → `net` 应出现 `nicN usb-tether up`；
+  失败看 `xhci: net ...` / `probe ... result=net-*` 一行。
+- **限制**：CDC-NCM（部分新 Android / iPhone）未做；RNDIS 的 OOB/多包聚合未做；
+  不涉及 Type-C 的 PD/Alt Mode（见 03d）。
+
+### 03f — 修复：不支持 USB 设备的重枚举风暴（拖死输入 / 手机共享自动关闭）✅ 本轮
+
+> 真机症状：插手机（MTP/充电模式，类描述符不是存储/HID/网络）后，串口无限刷
+> `xhci: hotplug … connect → addressed → result=other → removed`，整机像卡住、键盘
+> 打字没反应；手机刚开的「USB 网络共享」过一会儿自己关掉。
+
+- **根因（两个叠加）**：
+  1. 不支持设备每个周期都被 `reset_port` + **禁用 slot**。xHCI 的 Disable Slot 会让设备
+     掉线重枚举 —— 真机上这一下让 Android 判定 USB 不稳而关掉 tethering；重枚举又把 xhci
+     卡住，键盘端点长时间不被轮询（输入被饿死）。
+  2. `hotplug_poll` 在设备每断一次（`ccs=0`）时就把 `port_fail` 清零 —— 指数退避永远
+     停在 400 个周期，风暴停不下来。
+- **修复**（`user/srv/src/xhci_srv.rs`）：
+  - 「已寻址但用不了」的设备（`result=other` / `result=storage-fail/hid-fail/net-fail`）
+    → `hold_device`：**保留 slot、不禁用、不释放分组、不再复位**，主机不再碰它。
+  - 设备**真的断开**（ccs=0）时 `release_held` 才禁用 slot/释放分组；下一次 ccs=1 按新设备
+    或新 USB 模式重新枚举 —— 手机切到 RNDIS 共享模式因此能被识别并拉起。
+  - 拔出不再清零 `port_fail`，退避恢复 400→6400 真正增长。
+  - 保留/释放各打一行含 `class/vid/pid` 的日志（不再"出问题什么都没有"）。
+  - 同类设备已存在（第二块 U 盘等）不再误判 `other`，统一走保留路径。
+- **验证（QEMU 运行期 QMP 热插）**：
+  - `device_add usb-ccid` → 一次 `… -> held (addressed, untouched until unplug)`，随后零新增
+    hotplug 行；期间 `echo heldok` 正常；`device_del` → `held device released (unplugged)`。
+  - `device_add usb-net`（RNDIS）→ `result=net` + `xhci: net rndis …` +
+    `netstack: nic1 link up (usb-tether OK)` + DHCP —— 「手机切到共享模式」能被识别并拉起。
 
 ### 03c 续 — ISO9660 只读文件服务（`iso9660_srv`）✅ P11a 已完成
 

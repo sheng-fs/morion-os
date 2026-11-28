@@ -70,9 +70,7 @@ fn print_sig(sig: &[u8; 16]) {
 
 /// 永不返回的保活循环（无设备 / 初始化失败时用）。
 fn idle() -> ! {
-    loop {
-        sys_sleep(500);
-    }
+    crate::common::idle_serving()
 }
 
 impl Blk {

@@ -35,15 +35,16 @@ impl KeyQueue {
         }
     }
 
-    /// 推入一个字节; 队列已满返回 `false` (该字节被丢弃)。
-    fn push(&mut self, c: u8) -> bool {
+    /// 推入一个字节; 队列已满时**丢掉最老的键**，保证新按下的键（回车 / Ctrl+C）
+    /// 永远能进队列 —— 否则等待期间用户按的 Ctrl+C 会被静默丢弃，卡住的调用
+    /// 永远等不到取消信号。
+    fn push(&mut self, c: u8) {
         if self.count >= QUEUE_LEN {
-            return false;
+            self.pop();
         }
         self.buf[self.tail] = c;
         self.tail = (self.tail + 1) % QUEUE_LEN;
         self.count += 1;
-        true
     }
 
     /// 取走最老的字节; 空队列返回 `None`。
@@ -55,6 +56,31 @@ impl KeyQueue {
         self.head = (self.head + 1) % QUEUE_LEN;
         self.count -= 1;
         Some(c)
+    }
+
+    /// 取出队列里的 Ctrl+C（`0x03`）。
+    ///
+    /// 找到则返回 `true`，且**清空整个队列**：取消意味着"放弃等待期间的一切输入"，
+    /// 用户卡住时乱按的键不应在恢复后串进下一行命令；找不到则原样放回，返回 `false`。
+    fn take_cancel(&mut self) -> bool {
+        let mut tmp = [0u8; QUEUE_LEN];
+        let mut n = 0usize;
+        let mut found = false;
+        while let Some(c) = self.pop() {
+            if c == 0x03 && !found {
+                found = true;
+            } else {
+                tmp[n] = c;
+                n += 1;
+            }
+        }
+        if found {
+            return true;
+        }
+        for &c in &tmp[..n] {
+            self.push(c);
+        }
+        false
     }
 }
 
@@ -71,6 +97,15 @@ pub fn pop() -> Option<u8> {
     QUEUE.lock().pop()
 }
 
+/// 从队列里**取出** Ctrl+C（`0x03`）；找到返回 `true`，同时**清空队列**。
+///
+/// 供可中断的同步 IPC (`SYS_CALL_CANCELABLE`) 使用：用户在等一个卡住的服务时按
+/// Ctrl+C，就是「放弃这次调用」。取消即作废等待期间按下的所有键，恢复后提示符
+/// 是干净的，不会把卡住时乱敲的字符串进下一行命令。
+pub fn take_cancel() -> bool {
+    QUEUE.lock().take_cancel()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,21 +114,31 @@ mod tests {
     fn pops_in_fifo_order() {
         let mut q = KeyQueue::new();
         assert_eq!(q.pop(), None);
-        assert!(q.push(b'a'));
-        assert!(q.push(b'b'));
+        q.push(b'a');
+        q.push(b'b');
         assert_eq!(q.pop(), Some(b'a'));
         assert_eq!(q.pop(), Some(b'b'));
         assert_eq!(q.pop(), None);
     }
 
     #[test]
-    fn drops_new_keys_when_full() {
+    fn drops_oldest_key_when_full() {
         let mut q = KeyQueue::new();
         for i in 0..QUEUE_LEN as u8 {
-            assert!(q.push(i));
+            q.push(i);
         }
-        assert!(!q.push(0xFF)); // 满: 丢新键, 不覆盖最老的
-        assert_eq!(q.pop(), Some(0));
+        q.push(0xFF); // 满: 丢最老的, 新键必须进队列 (回车/Ctrl+C 不能被吞)
+        assert_eq!(q.count, QUEUE_LEN);
+        let mut first = None;
+        let mut last = None;
+        while let Some(c) = q.pop() {
+            if first.is_none() {
+                first = Some(c);
+            }
+            last = Some(c);
+        }
+        assert_eq!(first, Some(1)); // 0 被挤掉
+        assert_eq!(last, Some(0xFF)); // 最新按下的键在
     }
 
     /// 跨越环形缓冲末尾的读写顺序必须正确。
@@ -108,10 +153,38 @@ mod tests {
         }
         // head = tail = 40: 再填满会跨过缓冲末尾回绕。
         for i in 0..QUEUE_LEN as u8 {
-            assert!(q.push(i));
+            q.push(i);
         }
         for i in 0..QUEUE_LEN as u8 {
             assert_eq!(q.pop(), Some(i));
         }
+    }
+
+    /// Ctrl+C 取消：清空整个队列（卡住时乱按的键不应串进下一行命令）。
+    #[test]
+    fn take_cancel_clears_queue() {
+        let mut q = KeyQueue::new();
+        for &c in b"ab\x03cd" {
+            q.push(c);
+        }
+        assert!(q.take_cancel());
+        assert_eq!(q.pop(), None, "取消后队列应为空");
+        assert!(!q.take_cancel(), "队列里没有第二个 Ctrl+C");
+        assert_eq!(q.pop(), None);
+    }
+
+    /// 没有 Ctrl+C 时 take_cancel 不丢任何键。
+    #[test]
+    fn take_cancel_preserves_queue_without_ctrl_c() {
+        let mut q = KeyQueue::new();
+        for &c in b"abcd" {
+            q.push(c);
+        }
+        assert!(!q.take_cancel());
+        assert_eq!(q.pop(), Some(b'a'));
+        assert_eq!(q.pop(), Some(b'b'));
+        assert_eq!(q.pop(), Some(b'c'));
+        assert_eq!(q.pop(), Some(b'd'));
+        assert_eq!(q.pop(), None);
     }
 }

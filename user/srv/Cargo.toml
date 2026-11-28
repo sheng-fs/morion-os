@@ -54,6 +54,7 @@ default = [
     "svc-r8169_srv",
     "svc-hda_srv",
     "svc-devmgr_srv",
+    "svc-input_srv",
 ]
 svc-sender = []
 svc-receiver = []
@@ -84,6 +85,7 @@ svc-wifi_srv = []
 svc-r8169_srv = []
 svc-hda_srv = []
 svc-devmgr_srv = []
+svc-input_srv = []
 
 [[bin]]
 name = "sender"
@@ -229,6 +231,11 @@ required-features = ["svc-hda_srv"]
 name = "devmgr_srv"
 path = "src/bin/devmgr_srv.rs"
 required-features = ["svc-devmgr_srv"]
+
+[[bin]]
+name = "input_srv"
+path = "src/bin/input_srv.rs"
+required-features = ["svc-input_srv"]
 
 [dependencies]
 # 用户态运行库: 入口样板 (crt0) / panic 处理 / 打印 / syscall / libvfs。

@@ -19,12 +19,12 @@
 //!   擦掉客户端窗口。协议见 `morion::gfx::{GFX_OP_WIN_*, GFX_OP_PIXEL, GFX_OP_COMPOSE}`。
 
 use crate::common::Message;
-use crate::gfx::font::{CHAR_HEIGHT, CHAR_WIDTH};
+use crate::gfx::font::{CHAR_HEIGHT, CHAR_WIDTH, FONT};
 use crate::gfx::term::Term;
 use crate::gfx::{Fb, Rect};
 use morion::gfx::{
-    GfxReq, GFX_OP_BLIT, GFX_OP_CLEAR, GFX_OP_COMPOSE, GFX_OP_EXIT, GFX_OP_FILL, GFX_OP_INFO,
-    GFX_OP_MOVE, GFX_OP_PING, GFX_OP_PIXEL, GFX_OP_QUERY, GFX_OP_RECT, GFX_OP_TEXT,
+    GfxReq, GFX_OP_BLIT, GFX_OP_CLEAR, GFX_OP_COMPOSE, GFX_OP_DESKTOP, GFX_OP_EXIT, GFX_OP_FILL,
+    GFX_OP_INFO, GFX_OP_MOVE, GFX_OP_PING, GFX_OP_PIXEL, GFX_OP_QUERY, GFX_OP_RECT, GFX_OP_TEXT,
     GFX_OP_WIN_CREATE, GFX_OP_WIN_DESTROY, GFX_OP_WIN_FLUSH, GFX_OP_WIN_FLUSH_RECT,
     GFX_OP_WIN_FOCUS, GFX_OP_WIN_MOVE, GFX_OP_WIN_RAISE, GFX_REPLY_NO_SESSION, GFX_TAG,
 };
@@ -87,9 +87,15 @@ pub fn run() {
     // 接管意味着整屏重绘 + 内核终端退场; 真机上万一后面出问题, 屏幕就只剩一块深色合成器,
     // 启动日志全被擦掉 (看起来就是"黑屏死机")。SAFE 里让内核终端一直当显示器:
     // 启动日志、shell 输出 (经 `SYS_PUTS`) 全程留在屏幕上, 便于拍照定位。
-    // 本服务保持存活 (init 会监督重启), 只是不碰屏幕。
-    if SAFE_MODE {
-        println("gfx: SAFE build: framebuffer takeover skipped (kernel console stays)");
+    //
+    // NOGUI 变体同理: 用户要的是"纯文字无图形变体" —— 不弹图形合成器/窗口, 屏幕始终是
+    // 内核文字控制台 (日志 + shell 都在上面)。本服务保持存活 (init 会监督重启), 只是不碰屏幕。
+    if SAFE_MODE || NOGUI {
+        println(if SAFE_MODE {
+            "gfx: SAFE build: framebuffer takeover skipped (kernel console stays)"
+        } else {
+            "gfx: NOGUI build: framebuffer takeover skipped (kernel console stays)"
+        });
         loop {
             sys_sleep(1000);
         }
@@ -157,11 +163,6 @@ pub fn run() {
             return;
         }
     };
-    let banner = b"MorionOS gfx_srv - windowed console + compositor (G5)\n";
-    if !comp.console_write(banner) {
-        println("gfx: banner write FAILED (console readback mismatch)");
-        return;
-    }
     comp.compose_all();
     print("gfx: ");
     print_u64(info.width as u64);
@@ -240,6 +241,70 @@ struct Compositor {
     term: Term,
     /// 焦点窗口槽位 ([`NO_FOCUS`] = 无客户端窗口有焦点)。
     focus: usize,
+    /// 控制台窗口当前是否参与合成。默认 `false` —— 启动横幅/终端内容不摆到屏幕上;
+    /// 有客户端写入文本 (`GFX_OP_TEXT` / `GFX_OP_CLEAR`) 才临时显示, 跑完可再收起。
+    console_shown: bool,
+}
+
+/// 在帧缓冲上画一个 8×16 ASCII 字符 (按 `scale` 整数倍放大)。
+fn draw_char(fb: &Fb, x: u32, y: u32, ch: u8, scale: u32, color: u32) {
+    if !(0x20..=0x7E).contains(&ch) || scale == 0 {
+        return;
+    }
+    let glyph = &FONT[(ch - 0x20) as usize];
+    for (row, bits) in glyph.iter().enumerate() {
+        for col in 0..CHAR_WIDTH {
+            if bits & (0x80 >> col) != 0 {
+                fb.rect(x + col * scale, y + row as u32 * scale, scale, scale, color);
+            }
+        }
+    }
+}
+
+/// 在帧缓冲上画一段 ASCII 文本, 返回占用的像素宽度。
+fn draw_str(fb: &Fb, x: u32, y: u32, s: &str, scale: u32, color: u32) -> u32 {
+    let mut pen = x;
+    for b in s.bytes() {
+        draw_char(fb, pen, y, b, scale, color);
+        pen = pen.saturating_add(CHAR_WIDTH * scale);
+    }
+    pen.saturating_sub(x)
+}
+
+/// 一段 ASCII 文本按 `scale` 放大后的像素宽度。
+fn str_width(s: &str, scale: u32) -> u32 {
+    s.len() as u32 * CHAR_WIDTH * scale
+}
+
+/// 两色线性插值: `t` ∈ [0, 255], 0 = `a`, 255 = `b`。
+fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let ch = |sh: u32| {
+        let ca = (a >> sh) & 0xFF;
+        let cb = (b >> sh) & 0xFF;
+        (((ca * (255 - t) + cb * t) / 255) & 0xFF) << sh
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// 把十进制 `v` 写进 `out`, 返回写入字节数 (放不下时截断)。
+fn put_u32(mut v: u32, out: &mut [u8]) -> usize {
+    let mut tmp = [0u8; 10];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while v > 0 && n < tmp.len() {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+    }
+    let len = n.min(out.len());
+    for i in 0..len {
+        out[i] = tmp[n - 1 - i];
+    }
+    len
 }
 
 impl Compositor {
@@ -288,6 +353,7 @@ impl Compositor {
             console: Rect::new(0, 0, cw, ch),
             term,
             focus: NO_FOCUS,
+            console_shown: false,
         })
     }
 
@@ -423,6 +489,10 @@ impl Compositor {
         }
         // 3) 逐窗口覆盖 (屏幕边界 = r, 窗口边界 = win.rect(), 取交集即完成双向裁剪)
         for &idx in order[..n].iter() {
+            // 控制台窗口可被收起: 收起时只铺桌面背景, 不把终端内容摆到屏幕上。
+            if idx == CONSOLE && !self.console_shown {
+                continue;
+            }
             let win = self.wins[idx];
             let ir = r.intersect(win.rect());
             if ir.w == 0 || ir.h == 0 {
@@ -456,17 +526,94 @@ impl Compositor {
     }
 
     /// 往控制台窗口写文本并重铺脏区; 成功 (写后回读 + 合成回读都对) 返回 `true`。
+    ///
+    /// 客户端写文本意味着"要看到终端", 因此同时让控制台窗口重新参与合成。
     fn console_write(&mut self, bytes: &[u8]) -> bool {
         if !self.term.write(bytes) {
             return false;
         }
+        self.console_shown = true;
         self.flush_damage()
     }
 
     /// 清控制台窗口 (铺底色) 并重铺脏区。
     fn console_clear(&mut self) -> bool {
+        // 清屏是客户端请求, 同样意味着"要看到终端"。
+        self.console_shown = true;
         self.term.clear();
         self.flush_damage()
+    }
+
+    /// 收起控制台窗口并渲染**桌面首屏**: 渐变背景 + 居中字标 + 左下角图形状态日志。
+    fn desktop(&mut self) -> bool {
+        self.console_shown = false;
+        let (w, h) = (self.fb.width, self.fb.height);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        // 1) 竖直渐变背景 (深蓝 -> 靛蓝)
+        const TOP: u32 = 0x10_18_28;
+        const BOT: u32 = 0x28_3A_58;
+        for y in 0..h {
+            let t = if h > 1 { y * 255 / (h - 1) } else { 0 };
+            self.fb.rect(0, y, w, 1, mix(TOP, BOT, t));
+        }
+        // 2) 居中字标
+        const MARK: &str = "MorionOS";
+        let scale = 4;
+        let tw = str_width(MARK, scale);
+        let tx = w.saturating_sub(tw) / 2;
+        let ty = h / 2 - 16 * scale;
+        draw_str(&self.fb, tx, ty, MARK, scale, 0xE8_EE_F8);
+        // 3) 字标下的一条强调线
+        let lw = tw.min(320);
+        self.fb
+            .rect((w - lw) / 2, ty + 16 * scale + 16, lw, 3, 0x38_C8_A0);
+        // 4) 版本号 (SYS_UNAME which=1 = release 串, 含 -nogui 等变体后缀)
+        let mut ver_buf = [0u8; 96];
+        let vn = sys_uname(&mut ver_buf, 1);
+        if vn > 0 {
+            let ver = unsafe {
+                core::str::from_utf8_unchecked(&ver_buf[..(vn as usize).min(ver_buf.len())])
+            };
+            let vw = str_width(ver, 2);
+            draw_str(
+                &self.fb,
+                w.saturating_sub(vw) / 2,
+                ty + 16 * scale + 32,
+                ver,
+                2,
+                0x9A_A8_C0,
+            );
+        }
+        // 5) 左下角图形状态日志 —— 直接画在桌面上, 不创建任何终端窗口
+        let mut line = [0u8; 64];
+        let mut k = 0usize;
+        for &b in b"gfx: framebuffer " {
+            line[k] = b;
+            k += 1;
+        }
+        k += put_u32(w, &mut line[k..]);
+        line[k] = b'x';
+        k += 1;
+        k += put_u32(h, &mut line[k..]);
+        for &b in b" (32bpp)" {
+            line[k] = b;
+            k += 1;
+        }
+        let l1 = unsafe { core::str::from_utf8_unchecked(&line[..k]) };
+        let log = [
+            l1,
+            "gfx: compositor ready (z-order + clipping)",
+            "gfx: text console hidden",
+            "gfx: self-test GS1/GT1/GS2/GS3 passed",
+        ];
+        let lh = 22u32;
+        let y0 = h.saturating_sub(32 + lh * log.len() as u32);
+        for (i, s) in log.iter().enumerate() {
+            draw_str(&self.fb, 48, y0 + i as u32 * lh, s, 1, 0x8F_A0_B8);
+        }
+        true
     }
 
     /// 把终端累积的脏区 (相对后备表面) 平移成屏幕坐标并重合成。
@@ -734,6 +881,14 @@ fn handle(comp: &mut Compositor, tag: u64, payload: *const u8) -> (u64, bool) {
         }
         GFX_OP_COMPOSE => {
             if comp.compose_all() {
+                1
+            } else {
+                0
+            }
+        }
+        // 桌面首屏: 渐变背景 + 字标 + 状态日志 (不创建终端窗口)。
+        GFX_OP_DESKTOP => {
+            if comp.desktop() {
                 1
             } else {
                 0

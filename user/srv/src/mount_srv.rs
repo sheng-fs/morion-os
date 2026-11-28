@@ -215,6 +215,68 @@ fn mount_auto_vol(domain: u64, vol: u64) -> u64 {
     r
 }
 
+/// 手动挂载指定卷到指定前缀 (前缀为空 → 走 [`mount_auto_vol`] 的 `/usb<卷号>`)。
+///
+/// 与自动挂载共用同一张表: 前缀已存在且「同域同卷」时幂等成功, 否则拒绝 (不静默
+/// 抢占别人的挂载点)。
+fn mount_vol_req(domain: u64, vol: u64, prefix: &[u8]) -> u64 {
+    // 卷编码只有 8 位 (`vfs::enc_of_vol`), 卷号 > 254 会与 `0 = 默认卷` 冲突。
+    if vol > 254 {
+        return u64::MAX;
+    }
+    if prefix.is_empty() {
+        return mount_auto_vol(domain, vol);
+    }
+    let enc = vfs::enc_of_vol(vol);
+    let mut nb = [0u8; MOUNT_PREFIX_MAX];
+    let n = match mount_norm_prefix(unsafe { core::str::from_utf8_unchecked(prefix) }, &mut nb) {
+        Some(n) => n,
+        None => return u64::MAX,
+    };
+    let canon = unsafe { core::str::from_utf8_unchecked(&nb[..n]) };
+    let r = if let Some(i) = mount_find(canon) {
+        let e = mount_at(i);
+        if e.domain == domain && e.vol_enc == enc {
+            (i + 1) as u64
+        } else {
+            u64::MAX
+        }
+    } else {
+        mount_add(canon, domain, enc)
+    };
+    print("mount-dbg: ");
+    print(canon);
+    print(" domain=");
+    print_u64(domain);
+    print(" slot=");
+    print_u64(r);
+    println("");
+    r
+}
+
+/// 把当前挂载表打印到控制台 (`mount` 命令)。
+fn mount_dump_all() {
+    println("mounts (prefix -> service domain, volume):");
+    let mut i = 0usize;
+    while i < MOUNT_MAX {
+        let e = mount_at(i);
+        if e.used {
+            print("  ");
+            print(unsafe { core::str::from_utf8_unchecked(&e.prefix[..e.plen as usize]) });
+            print(" -> domain ");
+            print_u64(e.domain);
+            if e.vol_enc != 0 {
+                print(" vol ");
+                print_u64((e.vol_enc - 1) as u64);
+            } else {
+                print(" vol default");
+            }
+            println("");
+        }
+        i += 1;
+    }
+}
+
 /// 把 `v` 的十进制写法写进 `dst`, 返回写入的字节数 (不使用堆)。
 fn dec_to_str(v: u64, dst: &mut [u8]) -> usize {
     let mut tmp = [0u8; 20];
@@ -350,9 +412,19 @@ pub fn run() {
                     sys_reply(u64::MAX);
                     continue;
                 }
-                // payload = MountVolReq { domain, vol }: 把某服务的额外卷挂到 `/usb<卷号>`。
+                // payload = MountVolReq { domain, vol, prefix[24] }: 前缀为空挂到
+                // `/usb<卷号>`, 否则挂到指定前缀 (手动 `mount <vol> <path>`)。
                 let req = unsafe { &*(msg.payload.as_ptr() as *const vfs::MountVolReq) };
-                sys_reply(mount_auto_vol(req.domain, req.vol));
+                let plen = req
+                    .prefix
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(vfs::MOUNT_PREFIX_MAX);
+                sys_reply(mount_vol_req(req.domain, req.vol, &req.prefix[..plen]));
+            }
+            vfs::VFS_MOUNTS_TAG => {
+                mount_dump_all();
+                sys_reply(1);
             }
             vfs::VFS_UMOUNT_TAG => {
                 if !mount_privileged(msg.from) {

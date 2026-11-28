@@ -79,9 +79,22 @@ pub fn init() -> u8 {
 }
 
 /// 读取键盘数据端口的一个字节 (scancode)
-pub fn read_scancode() -> u8 {
+///
+/// ⚠️ 只有在**输出缓冲确实有数据**时才读；否则 0x60 会返回上一条残留值或 0，
+/// IRQ1 处理函数据此把「伪中断」当成按键投递，用户态会看到 0x00 并误判"输入通路有活动"。
+pub fn read_scancode() -> Option<u8> {
     unsafe {
+        let mut status: PortReadOnly<u8> = PortReadOnly::new(STATUS);
+        let st = status.read();
+        if st & STAT_OUTPUT_FULL == 0 {
+            return None;
+        }
+        // bit5 = 数据来自 AUX（鼠标）口。IRQ1 只该拿键盘字节；AUX 字节留给
+        // 用户态 kbd 服务的鼠标轮询，否则鼠标包会被 IRQ1 吃掉一半。
+        if st & 0x20 != 0 {
+            return None;
+        }
         let mut data: Port<u8> = Port::new(DATA);
-        data.read()
+        Some(data.read())
     }
 }

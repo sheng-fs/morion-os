@@ -436,7 +436,8 @@ pub fn run() {
         ISO_VOL = vol_claim(iso_a(), 16, VOL_KIND_ISO, ISO_VOL_FALLBACK);
     }
     if !iso_mount() {
-        println("iso9660: mount FAILED (not a valid ISO9660 volume)");
+        println("iso9660: no valid ISO9660 volume - service disabled");
+        sys_mark_absent();
         return;
     }
     iso_selftest();

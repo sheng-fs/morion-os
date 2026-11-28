@@ -177,25 +177,35 @@ pub fn run() {
         return;
     }
 
-    // 图形自测 (GS-1 / GT-1) 放在**最前**: 它是唯一"看屏幕"的取证, 提前跑就不必等后面
-    // 几分钟的 NVMe FS 压测 —— 每次回归/开发都能立刻拿到图形结果 (g3b-reorder)。
-    // `gfx_srv` (域 15) 是后启动的服务, 帧缓冲要等它接管后才写得进去; 这里不必自旋等待 ——
-    // 首个 `ipc::call` 会一直等到它有回 (接管 + 进入请求循环) 为止。
-    // GS-1 (G2): 图形原语 + 共享表面 —— 画色带 → blit 上屏 → 服务端回读校验。
-    if gs1_gfx_primitives().is_none() {
-        return;
-    }
-    // GT-1 (G3a): 文本渲染外移 —— 服务内终端按显示列排版, 逐像素写后回读校验。
-    if gt1_text_rendering().is_none() {
-        return;
-    }
-    // GS-2 (G6): 图形服务自愈 —— 杀掉 gfx_srv, init 监督重启, 客户端重建共享会话后恢复。
-    if gs2_gfx_srv_restart().is_none() {
-        return;
-    }
-    // GS-3 (G5): surface 合成 / 多窗口 —— 两个部分重叠的窗口按 z 序合成上屏 (含边界裁剪)。
-    if gs3_window_compositor().is_none() {
-        return;
+    // 图形自测 (GS-1 / GT-1 / GS-2 / GS-3) 只在图形构建里跑。
+    // NOGUI 变体里 `gfx_srv` 不接管帧缓冲 (只保持存活、不应答请求): 这些用例既没有屏幕
+    // 可验, 首条 `SYS_CALL` 还会一直等不到回复 —— 直接跳过, 免得自测卡在图形那一步。
+    if NOGUI {
+        println("app: NOGUI build - gfx self-tests skipped");
+    } else {
+        // `gfx_srv` (域 15) 是后启动的服务, 帧缓冲要等它接管后才写得进去; 这里不必自旋等待 ——
+        // 首个 `ipc::call` 会一直等到它有回 (接管 + 进入请求循环) 为止。
+        // GS-1 (G2): 图形原语 + 共享表面 —— 画色带 → blit 上屏 → 服务端回读校验。
+        if gs1_gfx_primitives().is_none() {
+            return;
+        }
+        // GT-1 (G3a): 文本渲染外移 —— 服务内终端按显示列排版, 逐像素写后回读校验。
+        if gt1_text_rendering().is_none() {
+            return;
+        }
+        // GS-2 (G6): 图形服务自愈 —— 杀掉 gfx_srv, init 监督重启, 客户端重建共享会话后恢复。
+        if gs2_gfx_srv_restart().is_none() {
+            return;
+        }
+        // GS-3 (G5): surface 合成 / 多窗口 —— 两个部分重叠的窗口按 z 序合成上屏 (含边界裁剪)。
+        if gs3_window_compositor().is_none() {
+            return;
+        }
+        // 图形自测收尾: 渲染桌面首屏 (渐变背景 + 字标 + 图形状态日志), 收起文本控制台 ——
+        // 跑完测试后屏幕上不应再弹出终端窗口。失败不影响自测结论。
+        if !morion::gfx::show_desktop() {
+            println("app: gfx show_desktop FAILED (screen may keep the text console)");
+        }
     }
     // D0: I/O 端口能力门禁 —— 本域 (app) 未持任何 `IoPort` 能力, 读 CMOS 数据口必须被拒
     // (内核回 `u64::MAX`; 端口读只可能是 0..=0xFF, 不会与真实值混淆)。反面证据在回归里:

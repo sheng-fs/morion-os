@@ -70,6 +70,11 @@ fn read_ids(bus: u8, dev: u8, func: u8) -> Option<(u16, u16)> {
 }
 
 /// 扫描并返回所有存在的 PCI 设备。
+///
+/// ⚠️ 真机 AMD 平台对**不存在的总线**读配置空间会返回上一条配置访问的残留值，
+/// 盲扫 0..255 可能把同一设备复制成多个"幽灵"条目。xHCI 侧已用 **BAR0 去重**
+/// 兜底（见 `xhci_srv`）；这里必须保留全总线扫描 —— 改成只沿桥递归在真机上
+/// 会漏掉 NVMe（`block_srv` 回退 IDE、MFS 无法挂载），QEMU 回归却看不出来。
 pub fn enumerate() -> Vec<PciDevice> {
     let mut devices = Vec::new();
 
@@ -416,6 +421,43 @@ pub fn enable_memory_and_bus_master(bus: u8, dev: u8, func: u8) {
         0,
         CMD_MEMORY_SPACE | CMD_BUS_MASTER,
     );
+}
+
+/// 把设备的 PCI 电源状态切到 **D0**，返回切换前的状态（`0xFF` = 没有 PM 能力）。
+///
+/// 真机 ctrl#1/2 上的 xHCI 就是被固件留在 D3hot：CAP 寄存器能读（看起来一切正常），
+/// 但 USBCMD.RS / CRCR 写进去读回还是 0，Enable Slot 永远等不到完成事件。
+/// 先把 PMCSR 的 state 位清 0（D0），再开 Memory Space / Bus Master。
+pub fn set_power_d0(bus: u8, dev: u8, func: u8) -> u8 {
+    // Status bit4 = Capabilities List。
+    if config_read_word(bus, dev, func, 0x06) & (1 << 4) == 0 {
+        return 0xFF;
+    }
+    let mut ptr = config_read_byte(bus, dev, func, 0x34) & 0xFC;
+    let mut guard = 0u32;
+    while ptr >= 0x40 && guard < 48 {
+        let id = config_read_byte(bus, dev, func, ptr);
+        let next = config_read_byte(bus, dev, func, ptr + 1) & 0xFC;
+        if id == 0x01 {
+            // PCI Power Management: PMCSR 在 cap + 4，bits1:0 = PowerState。
+            let pmcsr = config_read_word(bus, dev, func, ptr + 4);
+            let old = (pmcsr & 0x3) as u8;
+            if old != 0 {
+                config_update_word(bus, dev, func, ptr + 4, 0x3, 0);
+                let mut t = 0u32;
+                while t < 200 && config_read_word(bus, dev, func, ptr + 4) & 0x3 != 0 {
+                    t += 1;
+                }
+            }
+            return old;
+        }
+        if next == 0 || next == ptr {
+            break;
+        }
+        ptr = next;
+        guard += 1;
+    }
+    0xFF
 }
 
 /// 打开 MSI-X: 置消息控制寄存器 bit15 (Enable) 并清 bit14 (Function Mask)。

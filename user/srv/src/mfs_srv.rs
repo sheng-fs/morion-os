@@ -5439,6 +5439,26 @@ pub fn run() {
         println("mfs: share batch descriptors FAILED");
         return;
     }
+    // 等块层把卷表列出来再认领：真机上 NVMe/AHCI/USB 的卷枚举可能比本服务启动慢，
+    // 过早 `block_list_volumes` 拿到 0 会让 MFS 回退到卷 1 并直接 mount/format 失败。
+    {
+        let mut tries = 0u32;
+        let mut n = 0u64;
+        while tries < 100 {
+            n = block_list_volumes(mfs_a(), 16);
+            if n != 0 && n != u64::MAX {
+                break;
+            }
+            if tries == 0 {
+                println("mfs: waiting for block volumes...");
+            }
+            sys_sleep(50);
+            tries += 1;
+        }
+        print("mfs: block volumes=");
+        print_u64(n);
+        println("");
+    }
     // 认领卷: 优先「主卷序号最大」的 MFS 卷 (= 最近一次 `mkfs.mfs` 过的那块), 其次
     // 第一个 MFS 卷; 空白盘没有 magic, 回退到约定卷号 1 (见 `mfs_vol_claim`)。
     unsafe {
@@ -5470,12 +5490,20 @@ pub fn run() {
     // 卷号回退一旦算错 (例如接了真 U 盘、换了镜像布局), 自动格式化会把别人的分区
     // 直接写掉 —— 这里宁可让服务不挂载 (上层会看到 FAILED), 也绝不动非 MFS 卷。
     let kind = vol_kind_of(mfs_a(), unsafe { MFS_VOL });
+    print("mfs: claim vol=");
+    print_u64(unsafe { MFS_VOL });
+    print(" sectors=");
+    print_u64(unsafe { MFS_VOL_SECTORS } as u64);
+    print(" kind=");
+    print_u64(kind as u64);
+    println("");
     if kind != VOL_KIND_UNKNOWN && kind != VOL_KIND_MFS {
         print("mfs: refuse to format non-MFS volume vol=");
         print_u64(unsafe { MFS_VOL });
         print(" kind=");
         print_u64(kind as u64);
         println("");
+        sys_mark_absent();
         return;
     }
     if !mfs_mount_or_format() {
@@ -5483,11 +5511,13 @@ pub fn run() {
         let (state, magic) = mfs_sb_magic_state(unsafe { MFS_VOL });
         if state == MFS_MAGIC_FAMILY_MISMATCH && magic == MFS_MAGIC_SUPER_V8 {
             if !mfs_serve_migrate_only(unsafe { MFS_VOL }) {
-                println("mfs: mount/format FAILED");
+                println("mfs: mount/format FAILED - no usable MFS volume");
+                sys_mark_absent();
                 return;
             }
         } else {
-            println("mfs: mount/format FAILED");
+            println("mfs: mount/format FAILED - no usable MFS volume");
+            sys_mark_absent();
             return;
         }
     }

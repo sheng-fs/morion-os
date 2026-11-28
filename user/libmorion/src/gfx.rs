@@ -76,6 +76,10 @@ pub const GFX_OP_WIN_FOCUS: u64 = 17;
 /// 合成器只把这一小块重新铺桌面背景 + 按 z 序叠窗口，避免整窗 / 整屏重画。
 /// 空矩形是合法的空操作（回 1）。
 pub const GFX_OP_WIN_FLUSH_RECT: u64 = 18;
+/// 渲染**桌面首屏**：渐变背景 + 居中 MorionOS 字标 + 左下角图形状态日志。
+///
+/// 文本控制台窗口保持隐藏；这条请求用于图形构建跑完自测后接管整屏，避免只剩一块纯色背景。
+pub const GFX_OP_DESKTOP: u64 = 19;
 
 /// 服务端回复值: 请求引用的**共享页在服务域里没有映射** (通常是服务刚重启过、旧映射没了)。
 ///
@@ -684,6 +688,16 @@ pub fn screen_size() -> Option<(u32, u32)> {
 pub fn compose() -> bool {
     call(&GfxReq {
         op: GFX_OP_COMPOSE,
+        ..Default::default()
+    }) == 1
+}
+
+/// 渲染桌面首屏（渐变背景 + MorionOS 字标 + 图形状态日志）；成功返回 `true`。
+///
+/// 图形构建里跑完图形自测后调用它 —— 屏幕停在桌面首屏，不残留终端窗口。
+pub fn show_desktop() -> bool {
+    call(&GfxReq {
+        op: GFX_OP_DESKTOP,
         ..Default::default()
     }) == 1
 }

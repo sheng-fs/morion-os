@@ -6,6 +6,188 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-11-27
+
+**真机回归修复：mount 卷表、dhcp 误报、IRQ1 伪中断、USB 键盘接口号、终端大字号。**
+
+### 修复
+
+- **`mount` 卷表全是 `unknown 0 sectors`**（`user/srv/src/shell.rs`）：`shell_mount`
+  误用了 app 的 `RESULT_BUF`，而 shell 只把 `SHELL_RESULT_BUF` 共享给了 block_srv，
+  卷描述符写进了一个 shell 看不到的页。改用 `SHELL_RESULT_BUF` 后，`mount` 能显示
+  真实的卷号 / 文件系统 / 扇区数。
+- **手动 `dhcp` 首包失败就误报 failed**（`netstack_srv.rs` + `shell.rs`）：USB 网卡
+  链路刚 up 时 RNDIS 的 TX 端点可能还没就绪，第一包 DISCOVER 发不出去并不代表失败；
+  `dhcp_tick` 每 500 ms 会继续重发。现在 `NETS_OP_DHCP_RENEW` 一律回「已受理」，
+  shell 等待 2 s 后再打印 `net` 的最终租约，不再出现「命令说 failed、几秒后自己拿到
+  地址」的矛盾日志。
+- **IRQ1 伪中断 / 鼠标字节被键盘吃掉**（`kernel/src/arch/idt.rs` + `keyboard.rs`）：
+  中断处理不再无条件读 0x60 —— 先查输出缓冲 OBF、再排除 AUX（鼠标）字节，且丢弃
+  `0x00/0xFF`。此前每个 IRQ1 都把残留 0 当成 scancode 投递，导致 kbd 的「5 s 无键」
+  诊断被反复重置成刷屏，鼠标包也可能被读走一半。
+- **USB HID `SET_PROTOCOL` 发错接口**（`xhci_srv.rs`）：wIndex 以前恒为 0；复合设备
+  （键盘 + 鼠标 + 多媒体键共用一个接收器）里接口 0 常常不是键盘，boot 协议没切过去，
+  自然一个键都读不出。现在按实际 HID 接口号发送，并在 `USB HID keyboard ready`
+  一行打印 `iface=` / `boot=`，便于真机核对。
+- **xHCI 控制器命令环超时**（`xhci_srv.rs`）：新增 `cmd-timeout` 现场日志
+  （USBCMD / USBSTS / CONFIG / CRCR / DCBAAP / ERDP / 两条环游标），并在**首次枚举**
+  遇到 Enable Slot 超时时做一次硬恢复（HCRST → 重新编程 ERST/DCBAAP/CONFIG/CRCR →
+  重启 → 重发 Enable Slot）。现场证据 `USBCMD=0x8 / USBSTS=0x1011 / CRCR=0` 说明控制器
+  已进入 HCE、RS 被自动清零，只拨 RS 回不来。运行期热插拔不触发恢复，避免打断正在
+  工作的手机共享/键盘。
+- **PCI 设备从 D3hot 拉回 D0**（`kernel/src/arch/pci.rs` + `device.rs`）：真机
+  ctrl#1/2 的 xHCI 被固件留在 D3hot —— CAP 寄存器能读，但 USBCMD.RS / CRCR 写进去
+  读回仍是 0。设备授权时先遍历 PM 能力、把 PMCSR 的 PowerState 清 0（D0），再开
+  Memory Space / Bus Master，并打印 `pci: device b:d.f powered D0 (was D3)`。
+- **多实例 DMA 窗口重叠**（`kernel/src/device.rs`）：`DEVICE_MULTI_DMA_STRIDE` 还是
+  旧的 24 页，而 xHCI 每个实例已经要 46 页 —— ctrl#1/2 的 DMA 映射会覆盖前一台控制器
+  的 slot 页。步长改为 46 页，DMA 窗口从 `+0x65_0000` 移到 `+0x100_0000`（16 MiB），
+  避开单实例设备窗口、NIC 表与 wifi/input 共享页。
+- **xHCI 诊断再补两项**：初始化/恢复后立刻回读 CRCR（写丢时打印
+  `CRCR write lost: want=… read=…`），并在控制器头打印 `rt=+0x… db=+0x…`，
+  用于判断运行时寄存器是否落在 BAR 映射范围内。
+- **PCI 枚举回退为全总线扫描 + xHCI BAR0 去重**：曾尝试"只沿 PCI-to-PCI 桥递归"，
+  在 QEMU 回归通过，但真机上漏掉了两颗 NVMe（`block_srv` 回退 IDE、MFS 无法挂载、
+  shell 卡在登录前）。已恢复原全总线扫描；幽灵 xHCI 的防护改由驱动侧
+  **BAR0 去重**承担（`xhci: skip duplicate controller …`）。
+- **PS/2 内置键盘完整初始化**（`kbd.rs`）：只发 `0xAE + 0xF4` 在真机上不够 ——
+  ASUS 笔记本固件把配置字节的 **translation(bit6)** 关掉、或把**键盘时钟(bit4)** 禁止，
+  于是收到 set 2 码却按 set 1 解码，或键盘根本不发字节。现在按 Linux `atkbd` 序列：
+  `0xAD` → 读配置字节 → 开 IRQ1/translation、清时钟禁止 → `0x60` 写回 → `0xAE`
+  → `0xF4` 等 ACK，并打印 `kbd: controller init cfg=0x… scan=on/no-ack`。
+- **盘符**（`shell.rs`）：卷号 0..23 对应 `C:`..`Z:`。`mount`/`drives` 的卷表每行
+  显示盘符；`mount C: [path]`、`umount C:`、`ls C:`、`cd C:` 都接受盘符。
+  `mount C: /data` 之后 `C:` **跟随实际挂载点**（不再硬编码 `/usb0`），`umount`
+  时清掉映射。原有十进制卷号继续可用。
+- **Hub 下游诊断与 USB3 描述符**（`xhci_srv.rs`）：端口上电失败、`GET_PORT_STATUS`
+  无回复、端口无连接都会各打一行；CCS 等待从 200 ms 放宽到 500 ms。Hub 描述符
+  改为按 **12 字节**请求，并在读 class 描述符前先 **SET_CONFIGURATION** —— 真机
+  USB3 Hub 在未配置时会对 hub 描述符直接 STALL（EP0 cc=6）；USB2 Hub 返回 9 字节
+  短包仍可解析。HID `Configure Endpoint` 失败时打印完成码 / DCI / MPS / interval /
+  slot / 环地址，并在成功后记录 `s.bulkin_dci`（否则传输入口会敲到 DCI 0）。
+- **HID cc=17（Invalid TR Dequeue Pointer）**：槽位页会在不同设备间复用，
+  旧 TRB 的 cycle/param 残留会让 xHC 拒绝新环。`Ring::new` 现在先把整条环清零；
+  若仍报 cc=17，自动换 **Bulk OUT 环**（HID 用不到）重试一次并打印
+  `kbd endpoint ring retried with bulkout ring - OK`。
+- **kbd 空闲日志不再刷屏**（`kbd.rs`）：鼠标/伪中断也会让 `got` 变 true，
+  以前会把诊断计时重置成每 5 s 一条；现在 5 s 只打一次、60 s 再打一次，
+  之后静默。
+- **服务自报「硬件不存在」协议**（`SYS_MARK_ABSENT=77` / `SYS_DOMAIN_ABSENT=78`）：
+  文件服务在确认没有对应硬件/卷后调用 `sys_mark_absent()`；`init` 巡检到任务退出时
+  先查该标记，命中就打印一次 `init: <name> (domain N) hardware/volume absent -
+  service disabled` 并**不再重启**。ext2 / iso9660 已接入；mfs 在没有可用 MFS 卷时
+  接入。fat32 / exfat 仍保留常驻慢轮询（U 盘热插拔需要），不会被这个协议停掉。
+- **MFS / ext2 启动时序**：真机上 NVMe/AHCI/USB 卷枚举可能慢于服务启动。
+  `mfs_srv` 先等块层列出卷（最多 5 s）并打印 `mfs: block volumes=…`、
+  `claim vol=… sectors=… kind=…`；`ext2_srv` 找不到 ext2 卷时改为 idle，
+  不再被 init 反复重启、触发 “rapid failures” 把启动日志刷满。
+- **NVMe 日志带 PCI 位置**：`[OK] NVMe controller at b:d.f BAR0=…`，便于确认真机
+  选中的是 Windows 盘还是 Morion 测试盘。
+- **xHCI 两阶段初始化**（`xhci_srv.rs` + `DeviceGrant` 增加 `bus/dev/func`）：
+  同一 PCI 设备上的多个 xHCI 功能（真机 USB4 路由器是 `08:00.1` 与 `08:00.4`）
+  共享路由器状态，对其中一个做 HCRST 会把另一个打回 `CRCR=0 / RS=0`。以前逐台
+  「复位 → 编程 → 启动」，后一台的复位会把前一台刚启动的控制器干掉——真机表现正是
+  ctrl#1 启动日志正常、census 时却已停机并在 IOVA 0 报 AMD-Vi 页故障。现在先对所有
+  控制器做 HCRST，再统一编程环/DCBAAP/CRCR 并启动；日志增加 `ctrl#N at b:d.f`。
+- **终端字号放大**（`kernel/src/video/font.rs` + `mod.rs`）：8x16 字模按 2 倍渲染成
+  16x32，1080p 下远看更清楚；光标同步加粗。小屏（如 QEMU 1024x768）放不下 25 行
+  LOGO 时自动退化成一行字标，不再显示被裁掉一半的图案。
+
+### 文档
+
+- 新增 [docs/verification-backlog.md](docs/verification-backlog.md)：按「真机通过 /
+  仅 QEMU / 未测 / 阻塞 / 未实现」记录尚未验证的项，包含 1 TB 盘、USB 键盘、网络
+  拔插、三变体终屏等清单与测试记录模板。
+
+## [Unreleased] — 2026-11-23
+
+**图形构建不再弹出 shell 文本窗口：移除 shell 输出镜像。**
+
+### 变更
+
+- **删除 shell 屏幕镜像**（`user/srv/src/shell.rs`、`user/libmorion/src/syscall.rs`）：
+  移除 `screen_mirror_on()` 与 `sink()` 里的 `gfx::print` 分支 —— shell 的输出只走内核
+  终端 + COM1，不再写进 `gfx_srv` 的屏幕控制台。图形构建跑完启动自测后，屏幕上只保留
+  测试/合成器画面，不会再弹出一块覆盖图形的 shell 窗口；终端留待桌面阶段以独立窗口接回。
+  `clear` 命令同步只清内核终端，不再清图形屏幕。NOGUI / SAFE 变体本来就用内核文字控制台，
+  行为不变。
+- **NOGUI 变体跳过图形自测**（`user/srv/src/app.rs`）：`gfx_srv` 在无图形构建里不接管
+  帧缓冲也不应答请求，GS-1 / GT-1 / GS-2 / GS-3 既没有屏幕可验、首条 `SYS_CALL` 还会
+  一直等不到回复。现在 NOGUI 下直接打印 `app: NOGUI build - gfx self-tests skipped` 并
+  跳过，其余自测照常跑。
+- **图形构建收尾渲染桌面首屏**（`user/srv/src/gfx_srv.rs` + `user/libmorion/src/gfx.rs` + `user/srv/src/app.rs`）：
+  控制台窗口默认不参与合成，启动横幅只写进后备表面；客户端写入文本/清屏时才临时显示
+  （GT-1 需要）。新增 `GFX_OP_DESKTOP(19)`：跑完 GS-3 后渲染渐变背景 + 居中 `MorionOS`
+  字标 + 版本号 + 左下角图形状态日志（framebuffer / compositor / console hidden /
+  self-test 结果），屏幕上不再残留终端窗口，也不会只剩一块纯色背景。
+- **修复「第一条命令正常、第二条卡死」**（`user/srv/src/common.rs` + 各服务 `idle`）：
+  Morion 的 IPC 是同步的（`SYS_CALL` 阻塞到对方回复），而多个服务在「没有设备/网卡」时
+  只是 `sleep` 不收消息 —— 客户端因此永久阻塞。现在统一为 `idle_serving()`：服务保持
+  存活并**对每个请求回 0**（不可用），上层立刻拿到失败并打印提示（对应 Linux 的
+  `ENETDOWN` / QNX 的 `ESRCH` 语义）。涉及 netstack / net / e1000e / e1000 / r8169 /
+  xhci / ahci / virtio-blk / hda / httpd。
+- **网络协议栈在开机无网卡时不再退出**（`user/srv/src/netstack_srv.rs`）：原先首张网卡
+  取不到 MAC 就 `idle` 退出，之后手机 USB 共享插上时没人处理 `NET_LINK_UP`。现在只把
+  该链路标为 down 并继续运行，热插拔通知到达即拉起 DHCP（QEMU 实测：开机后 `device_add
+  usb-net` → `netstack: nic0 link up (usb-tether OK)`）。
+- **新增手动挂载与手动网络配置命令**（`shell.rs` / `mount_srv.rs` / `libmorion`）：
+  - `mount` 列出挂载表与卷表（id / 文件系统 / 扇区数）；`mount <vol> [path]` 手动把卷挂到
+    指定路径（省略 path 沿用 `/usb<卷号>`）；`umount <path>` 卸载。
+  - `dhcp [nic]`（别名 `dhcp renew`）手动重发 DHCP DISCOVER；`ip dhcp <nic>` 从静态切回 DHCP；
+    `ip <nic> <addr>/<prefix> [gw <gw>] [dns <dns>]` 配置静态 IPv4（顺带 ARP 学网关）。
+  - 协议面：`MountVolReq` 增加可选前缀（新增 `mount_vol_at` / `VFS_MOUNTS_TAG`）；netstack 新增
+    `NETS_OP_DHCP_RENEW / SET_IP / SET_DHCP`。内核给 shell 补 `MapInto(block)` 以便读回卷表。
+  - `net` 在无租约时显示 `ipv4=no-lease gw=none`。
+- **USB 网络共享拔插后能重新获取 DHCP**（`user/srv/src/common.rs` + `xhci_srv.rs` +
+  `netstack_srv.rs`）：新增 `NET_LINK_DOWN_TAG`，驱动在网卡设备被移除时通知协议栈；
+  协议栈把链路置 down、清地址与 DHCP 状态。真人真机上手机反复切换 USB 模式时，旧实现
+  会一直认为链路 up，新的 UP 通知被"已经 up"忽略，最终停在 `ipv4=0.0.0.0` + `no route`。
+  同时 `net` 命令在无租约时显示 `ipv4=no-lease gw=none`，不再打印容易误解的 `0.0.0.0`。
+- **手机自带的存储接口不再当 U 盘探测**（`user/srv/src/xhci_srv.rs`）：部分手机同时暴露
+  Mass Storage 接口（老"U 盘模式"/手机助手驱动盘），对它跑 SCSI INQUIRY 必然失败并引起
+  重枚举。现在已知手机厂商 VID（Huawei/Google/Xiaomi/OPPO/vivo/Sony/Samsung/Apple/OnePlus）
+  的 class-08 接口直接归 `other`，只保留地址、不探存储。
+- **收紧 USB 设备分类，避免把手机网络共享当成 U 盘**（`user/srv/src/xhci_srv.rs`）：
+  以前"存在 Bulk 端点对"就判 storage —— RNDIS/厂商自定义类的网络接口也有 Bulk 对，于是
+  手机共享被误判成存储、去跑 SCSI INQUIRY 必然失败并触发重枚举。现在 (a) 只有接口
+  class=0x08 (Mass Storage) 才收集 SCSI Bulk 对、才判 storage；(b) 补认华为/微软 RNDIS
+  的 0xFF/0x42/0x01 封装（连同其通知端点）；(c) 有 CDC/RNDIS 接口时始终优先判 net。
+- **exFAT 卷认领改为热插拔等待**（`user/srv/src/exfat_srv.rs`）：真机 USB 枚举时间不固定
+  （手机共享反复重枚举时更慢），固定 10 s / 60 s 超时都可能错过。现在服务一直等到出现
+  exFAT 卷为止，等待期间用非阻塞收包应答请求（一律回失败，客户端不会卡住）；卷出现即挂载，
+  无需重启。仍保留"绝不回退到约定卷 5"的修正。
+- **修复真机 U 盘 exFAT 分区挂不上**（`user/srv/src/exfat_srv.rs`）：真机上 xHCI 枚举比
+  服务启动晚，`vol_claim_wait` 只等 10 s，超时后回退到"约定卷 5"——那其实是别的文件系统，
+  于是打印 `mount FAILED vol=5 stage=2`。现在 (a) 等待上限提到 60 s（本服务在后台等卷，
+  不影响 init 与 shell）；(b) 找不到 exFAT 卷时**不再回退到 5**，只打印
+  `exfat: no exFAT volume present - idling` 并保持存活、请求回失败。
+- **修复真机上 `exfat_srv` 挂载失败引发的无限重启**（`user/srv/src/exfat_srv.rs` +
+  `user/srv/src/init.rs`）：真机 USB 启动时 `exfat: mount FAILED vol=5 stage=2`，服务直接
+  `return` 退出 → init 立刻重启，循环六十多次，把控制台刷满、shell 输入被冲掉。现在挂载
+  失败改为**保持存活**（对后续请求回失败），不再退出；init 另加一道**累计重启预算**
+  （`MAX_TOTAL_FAILS = 20`，不清零），兜住"每次活过 2 s 仍在同一处失败"的慢循环。
+- **修复变体缓存导致的交叉污染**（`Makefile`）：变体标志文件原先放在各自 `OUT_DIR`
+  里，从 SAFE 切回普通构建时普通目录的标志没变，会复用上次 SAFE 产出的内核
+  （实测普通 ISO 的 `uname` 报 `0.4.0-safe`）。标志改存 `build/.variant-active`
+  （所有变体共用），切变体即触发内核/引导器/服务重建。
+
+## [Unreleased] — 2026-11-22
+
+**真机输入/网络稳定性：USB 热插拔不再复位风暴；PS/2 键盘补发扫描使能。**
+
+### 修复
+
+- **xhci 热插拔改为「保住设备」而非反复复位/禁用 slot**（`user/srv/src/xhci_srv.rs`）：
+  已寻址但无法投入使用的设备（`result=other` / `*-fail`）**保留 slot、不再复位、不禁用**；
+  只有设备真的断开（拔线 / 手机切换 USB 模式）才释放该 slot 并重新枚举。此前的
+  「禁用 slot」会让设备掉线重枚举 —— 真机上这一下让 Android 判定 USB 不稳而自动关掉
+  USB 网络共享，并形成复位风暴把键盘输入饿死。真机直通（华为 `12d1:108a` RNDIS）
+  验证：识别为 `net`、DHCP 拿到地址、设备重枚举后自动接回。
+- **PS/2 键盘补发 `0xF4`（Enable Scanning）**（`user/srv/src/kbd.rs`）：`0xAE` 只使能了
+  控制器接口，部分笔记本 UEFI 会把键盘设备留在「扫描禁用」态，导致 OBF 恒为 0、IRQ 与
+  轮询都拿不到字节（实机表现：按什么键都没反应、`kbd: no key in 60s`）。现在初始化即发
+  `0xF4`，并在 60 s 无键时自动重发一次（不重刷也能自恢复）。Linux `atkbd` 同此做法。
+
 ## [Unreleased] — 2026-11-18
 
 **身份模型落地：Principal + Grant（MFS9），彻底移除 uid/gid。**
@@ -96,9 +278,113 @@
   `init: driver <id> abi mismatch`。
 - **文档**：shell-reference / roadmap-driver D1c / dev-reference #117 / README / CHANGELOG。
 
+### 输入事件服务骨架（IN-1，为 GUI 输入铺路）
+
+- **新增引导域 29 `input_srv`**（`BOOT_DOMAINS` 29→30）：输入从「内核 64 字节键队列」
+  演进到**事件 + 焦点路由**模型 —— `InputEvent{kind,code,mods}` 4 字节事件环（64 条，
+  满时挤最老）、修饰键位图（Shift/Ctrl/Alt）、焦点域（默认 8 = shell）。
+- **IPC 契约**：`INPUT_REQ_TAG` + `STATUS / SET_FOCUS / POLL / INJECT`；POLL 把事件
+  拷进调用方共享页并清空环；INJECT 供驱动把扫描码翻译成事件后灌入。
+- **接线**：shell 启动时 `set_focus` 并打印 `input_srv: focus wired`；shell/app/gfx
+  获 SendTo/MapInto 授权（gfx 备将来窗口焦点路由）；libmorion 新增 `morion::input`
+  客户端（共享页基址 `0xA1_0000`，按域派生）。
+- **边界**：驱动仍走现有内核键队列（两条路并行、可回退）；init 暂不监督本服务
+  （DRIVER_MANIFESTS 不含）；事件翻译驱动接线是下一步。
+
+### 修复：真机 USB 设备「重枚举风暴」拖死输入 / 手机 USB 共享自动关闭
+
+- **现象**：真机插上手机（MTP/充电等类描述符不是存储/HID/网络）后，串口/屏幕上无限刷
+  `xhci: hotplug ... connect → addressed → result=other → removed`，整机像卡住、键盘打字
+  没反应（`kbd: no key in 60s`）；手机端刚打开的 **USB 网络共享**过一会儿自己关掉。
+- **根因**：① 不支持设备每轮都被 `reset_port` + **禁用 slot**；xHCI 的 Disable Slot 会让
+  设备掉线重枚举 —— 真机上这一下让 Android 判定 USB 不稳而关掉 USB 网络共享，重枚举又
+  占满 xhci 把键盘输入饿死；② 设备每断一次就把 `port_fail` 清零，指数退避永远停在
+  400 个周期 —— 风暴停不下来。
+- **修复**：
+  - 「已寻址但用不了」的设备（`result=other` 或 `result=*-fail`）**原样保留 slot**：
+    **不禁用 slot、不释放分组、不再复位**。主机把它留在「已寻址」状态后就不再碰它，
+    设备因此不会掉线，Android 也不会因为 USB 反复复位而关掉共享。
+  - 只有设备**真的断开**（ccs=0，真拔线 / 手机切换 USB 模式）时才禁用该 slot、释放分组；
+    下一次 ccs=1 按新设备/新 USB 模式**重新枚举**——于是手机切到 RNDIS 共享模式能被识别。
+  - 移除「拔出即清零 `port_fail`」：退避恢复为真正的 400→6400 周期指数增长。
+  - 保留/释放各打一行带 `class/vid/pid` 的日志（解决「出问题却什么都没有」）。
+  - 同类设备已存在（如第二块 U 盘）不再误判成 `other`，统一走保留路径。
+- **验证（QEMU 运行期 QMP 热插）**：
+  - `device_add usb-ccid` → 一次 `result=storage-fail … -> held (addressed, untouched until unplug)`，
+    随后 **零新增 hotplug 行**（不再复位/重枚举）；期间 `echo heldok` 正常回显；
+    `device_del` → `held device released (unplugged)`，重插只再枚举一次。
+  - `device_add usb-net`（RNDIS）→ `result=net` + `xhci: net rndis …` +
+    `netstack: nic1 link up (usb-tether OK)` + DHCP —— 证明「手机切到共享模式」能被识别并拉起。
+
+### USB 接口层 v2（Hub 热插拔 / 连接器清点）
+
+- **slot 池扩容**：每控制器 2 组 → 6 组 slot 页，DMA 授权 24 → 44 页；
+  新增 `SlotAlloc` 按位分配，拔出设备的组可回收复用。
+- **Hub 常驻 + 热插拔**：Hub slot 不再扫完即丢；运行期每 20 轮轮询下游
+  `GET_PORT_STATUS`，下游存储/键盘接入与拔出实时生效；根端口拔出会作废整棵子树。
+  同一 Hub 可同时带存储 + 键盘；嵌套 Hub 仍只扫一层（`nested-hub-ignored`）。
+- **连接器清点**：解析 xHCI Supported Protocol（xECP id=2，兼容规范编码与
+  QEMU 的反向编码），把根端口标成 USB2/USB3；`census`/`hotplug` 行增加 `proto=`，
+  `USB REPORT` 增加 `usb2=` / `usb3=`。
+- **Type-C 边界**：xHCI 只提供 Type-C 连接器的 USB 数据面（USB2/USB3 根端口）。
+  CC 极性、Power/Data Role、PD 合约与 Alt Mode 需要 UCSI/PD 控制器/EC；当前没有
+  ACPI AML / I2C / EC 栈，QEMU 也无 Type-C 模型，本轮**不伪造 PD 能力**。
+- **修复真机 Hub 抖动拖死输入**：Hub 下游端口改为「连续两次确认才动作」的防抖；
+  同一端口连续 6 次变化后静默 200 轮（约 20 秒）不再枚举/打日志；根端口连续 8 次
+  变化同样静默；只有 PRC 的复位事件不再打印。此前一个接触不良的 Hub 口会让
+  `xhci_srv` 陷入重枚举风暴，netstack 卡在向 xhci 的调用上，shell 的 `net` 永远不返回。
+- **USB 网络共享（手机 tethering）**：`xhci_srv` 内实现 CDC-ECM 与 RNDIS，
+  按配置描述符选 `bConfigurationValue`（QEMU RNDIS 为 2），RNDIS 响应兼容
+  `GET_ENCAPSULATED_RESPONSE` 与 notify 中断两条路径；内核 NIC 表新增
+  `NIC_KIND_USB`（域 19）。网卡配置完成后由驱动**单向通知** netstack
+  (`NET_LINK_UP_TAG`) 拉起 DHCP，协议栈不再周期性同步调用驱动探活。
+  QEMU 验证：`xhci: net rndis mac=52:54:0:12:34:57`、`NET-DHCP bound nic=3`、
+  `netstack: nic3 up (usb-tether OK)`。
+
+### 修复：真机执行 `net` 后键盘全部失效（驱动域栈溢出）
+
+- **根因**：`xhci_srv` 在真机热插拔枚举时把 8 页（32 KiB）用户栈压穿守护页。
+  守护页由分页器补不了，任务陷入「缺页 → 补不上 → 重试」的永久循环，整个 xhci
+  驱动域静默消失；netstack 的下一次 `NET_OP_INFO` 调用永远等不到回复，shell 阻塞在
+  同步 IPC 上。内核键队列仍在收键（方向键走 `SYS_CONSOLE_SCROLL` 直接翻屏，所以
+  「上下键好使」），但 shell 已不再读键 —— 回车 / Ctrl+C 自然全无反应。
+- **用户栈 8 页 → 32 页**（128 KiB）：多控制器状态数组 + 枚举/描述符解析 +
+  2 KiB 网络帧缓冲的调用链不再压穿守护页。
+- **栈溢出不再自我循环**：`#PF` 处理器识别守护页地址后**终止该任务**并打印
+  `user stack overflow: domain=...`，由监督者重启或让客户端拿到失败返回；
+  分页器对同一域的重复失败只报一次，避免刷屏把 shell 输出挤掉。
+- **netstack 去掉阻塞式探活**：USB 链路改由驱动 `NET_LINK_UP_TAG` 通知；
+  `link_call` 识别「通知被内核当成回复」的竞态并重发，MAC 不再被通知 tag 覆盖。
+- **根端口枚举失败指数退避**：400 → 6400 个轮询周期，设备不拔不再重试；
+  冷却期内不更新基线、不打日志（真机照片里 `ccs=1 → result=other → ccs=0` 的风暴消失）。
+- **PS/2 键盘显式使能**：`kbd_srv` 启动时发 `0xAE`，修复固件/OVMF 把 i8042
+  键盘口关掉时「按什么键都没反应」。
+- **USB 键盘的 Ctrl 修饰键**：`xhci_srv` 的 HID 解码此前只读 Shift，Ctrl 被静默丢弃
+  —— 在 USB 键盘上 **Ctrl+C 从来产生不了 `0x03`**。现在 Ctrl（左右）与 Ctrl+A..F
+  一起映射为行编辑控制字节，与 PS/2 路径一致。
+- **Ctrl+C 可以中止卡住的同步 IPC**：新增 `SYS_CALL_CANCELABLE(76)`，shell 域的所有
+  调用改走它。等待回复期间按 Ctrl+C，内核立刻把调用按失败返回；服务迟到的回复记入
+  「欠账表」，下次调用同一目标前丢弃，请求/回复不会错位。
+- **按键队列满不再吞新键**：内核键队列（64 字节）满时由「丢新键」改为「挤掉最老的键」，
+  回车 / Ctrl+C 永远能进队列；取消时同时清空队列，卡住期间乱按的字符不会串进下一行
+  命令。此前等待期间队列被塞满会把 Ctrl+C 静默丢弃，取消机制形同虚设。
+- **构建指纹**：shell 启动打印 `interactive cancel enabled (Ctrl+C aborts a stuck command)`
+  —— 真机上验证「刷的是不是带取消的新镜像」就看这一行。
+- 验证（QEMU，临时让 netstack 的 NETINFO 卡 20 s）：`net` 阻塞后**先灌 70 个乱键撑爆队列**，
+  再按 Ctrl+C —— 立即打印 `net: no link (netstack unavailable?)` → 干净提示符，
+  随后 `echo ok` 正常。
+- **验证**（QEMU `qemu-xhci` + 14 次热插拔 `usb-audio`）：风暴期间执行
+  `net` 立即返回 `nic0 ... / nic1 ...`，随后 `echo during` / `echo after` 均正常；
+  日志 0 条 `pager: map_anon FAILED`。`usb-net` 端到端仍为
+  `NET-DHCP bound nic=1`、`netstack: nic1 up (usb-tether OK), mac=0x573412005452`。
+
 ### 验证
 
 - `make fmt` / `make clippy` 全绿；内核单测 73 passed；libdevmodel 10 passed。
+- USB 回归（QEMU `qemu-xhci` + `usb-hub` + `usb-kbd`）：
+  `xhci: ctrl#0 usb2 ports=5..8` / `usb3 ports=1..4`，
+  `USB REPORT: ctrls=1 ports=8 usb2=4 usb3=4 connected=3 storage=1 hid=1 hub=1 errors=0`，
+  Hub 下游键盘 `census ... route=0x1 via=hub root=6 ... result=hid`；全量 `SELFTEST DONE`、0 FAILED。
 - 全量 QEMU 回归 `REGRESS_EXIT=0`，`DMA1 alloc/write/read/free OK`，
   `cap-audit: domains=29 caps=129 violations=0`。
 - `bash scripts/fuzz-syscall.sh`：`FUZZ OK calls=2000 seed=0x9e3779b97f4a7c15`，无故障行。

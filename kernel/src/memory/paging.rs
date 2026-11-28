@@ -35,10 +35,20 @@ pub const USER_SPACE_END: u64 = USER_SPACE_BASE + 0x0000_0080_0000_0000;
 /// 用户栈顶虚拟地址。所有用户程序共用同一套链接地址与固定布局 (见 `user/linker.ld`),
 /// 故栈位置也是全局常量 —— 引导期加载 (`exec::spawn_elf_at`) 与运行时 ELF 加载
 /// (`exec::spawn_elf`) 必须一致, 因此放在这里作为唯一来源。
-pub const USER_STACK_TOP: u64 = USER_SPACE_BASE + 0x40_1000;
+///
+/// 0x41_9000 而非最初的 0x40_1000: 栈**底**与守护页保持原址 (0x3F_9000 / 0x3F_8000,
+/// 紧贴 `block_srv` 块缓存区 `0x30_0000..0x3F_0000` 的上方一个页空档), 只把栈顶向上
+/// 扩出 24 页。若改成一味把栈底向下压, 会直接压进块缓存的固定映射区。
+pub const USER_STACK_TOP: u64 = USER_SPACE_BASE + 0x41_9000;
 
 /// 用户栈页数 (自 `USER_STACK_TOP` 向下增长)。
-pub const USER_STACK_PAGES: u64 = 8;
+///
+/// 32 页 = 128 KiB。原先只有 8 页 (32 KiB)，驱动域（尤其 `xhci_srv`：多控制器状态
+/// 数组 + 枚举/配置描述符解析 + 2 KiB 网络帧缓冲）在深度调用链上会把栈压穿守护页。
+/// 栈溢出后分页器补不了守护页，任务会陷入「缺页 → 补不上 → 再缺页」的永久循环，
+/// 表现为该驱动域整个消失（IPC 请求再无人应答，客户端 shell 跟着永久阻塞，
+/// Ctrl+C 也救不回来）。给足余量比逐个函数抠栈帧更可靠。
+pub const USER_STACK_PAGES: u64 = 32;
 
 /// 用户栈底 —— 栈最下面一页的起始地址 (`USER_STACK_TOP` 之下 `USER_STACK_PAGES` 页)。
 pub const USER_STACK_BOTTOM: u64 = USER_STACK_TOP - USER_STACK_PAGES * 0x1000;
@@ -727,7 +737,7 @@ mod tests {
         assert!(is_user_address(0x0000_00FF_FFFF_FFFF)); // P4[1] 末尾
     }
 
-    /// 栈守护页布局: 它在栈底正下方一页, 与 8 个栈页首尾相接且本身仍是用户地址
+    /// 栈守护页布局: 它在栈底正下方一页, 与全部栈页首尾相接且本身仍是用户地址
     /// (加载器不映射它, 于是栈溢出必然触发缺页而不是踩进相邻映射)。
     #[test]
     fn stack_guard_page_sits_below_stack() {

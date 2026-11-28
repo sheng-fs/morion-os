@@ -26,7 +26,7 @@
 
 ### 核心理念
 
-- **微内核可信基**：内核只对外暴露「系统调用」这一条边界，文件系统、网络、设备驱动、图形、Shell 等所有传统内核功能一律由用户态服务实现；留在内核里的只有 IPC、地址空间映射、保护域、能力等少数核心原语 —— 即便放进编号 0–63 的整张系统调用表，它们也只占其中一小部分（完整编号表见 [docs/dev-reference.md](./docs/dev-reference.md) 第 5 节）。
+- **微内核可信基**：内核只对外暴露「系统调用」这一条边界，文件系统、网络、设备驱动、图形、Shell 等所有传统内核功能一律由用户态服务实现；留在内核里的只有 IPC、地址空间映射、保护域、能力等少数核心原语 —— 即便放进编号 0–75 的整张系统调用表，它们也只占其中一小部分（完整编号表见 [docs/dev-reference.md](./docs/dev-reference.md) 第 5 节）。
 - **外核高性能路径**：通过"性能飞地"机制，利用 IOMMU / CHERI 等硬件能力，让游戏、AI 等高性能应用直接操作硬件，实现零内核陷落、零数据拷贝。
 - **能力安全模型**：抛弃传统 UID/GID 权限体系，以能力（Capability）作为唯一访问凭证，从根本上消除"root 可做任何事"的隐患。
 - **Anykernel 双形态驱动**：同一套驱动源码可编译为用户态服务进程（共享场景）或直通库（高性能场景），共享超过 90% 的代码。
@@ -44,21 +44,22 @@
 |------|------|------|
 | 微内核核心 | ✅ 已跑通 | 保护域、同步 / 异步 IPC、抢占式调度（含**带超时阻塞**）、地址空间与按需分页、中断路由（PIC + **LAPIC/MSI-X**，含**阻塞等中断**与**多向量 `wait_any`**）、能力系统（含**能力随 IPC 传递**） |
 | 真机启动 / 电源 | ✅ 已跑通 | UEFI 引导器从启动卷 Device Path 定位启动盘（`BootInfo` v5）；**`SAFE` 变体只暴露启动盘链上的块控制器**（USB 控制器永不裁剪）；shell `poweroff` 走 ACPI S5（FADT + DSDT `_S5`）、`reboot` 走 i8042 → `0xCF9` → 三重故障；PS/2 缺失时明确告警 |
-| 系统调用接口 | ✅ 56 个（编号 0–63） | 内核完整编号表见 [docs/dev-reference.md](./docs/dev-reference.md) 第 5 节；面向应用的子集见 [docs/app-dev-guide.md](./docs/app-dev-guide.md) 第 3 节 |
+| 系统调用接口 | ✅ 67 个（编号 0–75；67 已退役） | 内核完整编号表见 [docs/dev-reference.md](./docs/dev-reference.md) 第 5 节；面向应用的子集见 [docs/app-dev-guide.md](./docs/app-dev-guide.md) 第 3 节。`SYS_CRED(67)` 已退役（无处理程序）；身份走 `SYS_PRINCIPAL_INFO/BIND/OF(70–72)`，设备管理器 `SYS_DEVICE_ENUM(73)`，DMA 池 `SYS_DMA_ALLOC/FREE(74–75)` |
 | 能力安全模型 | ✅ 已跑通 | 能力槽 + **能力句柄**（打开时签发、每次 I/O 前校验、关闭时撤销），默认零能力；运行时可经 IPC **移交句柄**（移动）与**委派能力**（复制、无放大）——不必全靠启动期静态授权 |
-| 用户态驱动 | ✅ 部分 | 键盘驱动（IRQ1 / PS/2 存在性探测 + USB HID boot keyboard）；块设备服务（NVMe 驱动，含 IDE PIO 回退）；**多控制器 xHCI**（最多 4 台，USB 存储 + USB HID 键盘）；网络驱动 **`net_srv`（virtio-net，域 16）**—— N2/N3 驱动已跑通（modern：解析 virtio 能力 / 取 MAC / 建 RX·TX virtqueue / `DRIVER_OK` / **MSI-X 中断驱动收帧**，并自发 ARP 请求收到网关应答 `NET1 … ARP reply OK`）。**通用设备授权（D1）**：内核 [`device.rs`](./kernel/src/device.rs) 交出 `DeviceGrant`（BAR + 连续 DMA 块 + MSI-X 参数，不含设备语义），内核**不再有 NVMe 专属代码**，队列布局与设备协议都回到驱动域 —— 驱动还可用 `SYS_DEVICE_CONFIG_READ` 自行解析自己那台设备的 PCI 能力，MSI-X 表在别的 BAR 上时内核按 `BIR` 另映射给驱动 |
-| 用户态文件系统 | ✅ 部分 | FAT32（含 VFAT 长名）、tmpfs、原创 MorionFS v2（COW + 快照 + 空闲位图/空间回收 + 大文件间接块 + 变长目录项/长名 + 节点元数据 + inode 号间接层/硬链接/软链接 + **按卷几何格式化** + **显式格式化 `mkfs.mfs`、多卷与主卷切换**）、ext2（读 + 有限写）、exFAT（读 + 写，支持大容量/大簇卷） |
+| 用户态驱动 | ✅ 部分 | 键盘驱动（IRQ1 / PS/2 存在性探测 + USB HID boot keyboard）；块设备服务（NVMe 驱动，含 IDE PIO 回退）；**多控制器 xHCI**（最多 16 台、每控制器最多 6 个设备，USB 存储 + USB HID 键盘、**Hub 热插拔 + USB2/USB3 连接器清点**；Type-C 数据面，CC/PD 需 UCSI；USB 网络共享 CDC-ECM/RNDIS）；网络驱动 **`net_srv`（virtio-net，域 16）**—— N2/N3 驱动已跑通（modern：解析 virtio 能力 / 取 MAC / 建 RX·TX virtqueue / `DRIVER_OK` / **MSI-X 中断驱动收帧**，并自发 ARP 请求收到网关应答 `NET1 … ARP reply OK`）。**通用设备授权（D1）**：内核 [`device.rs`](./kernel/src/device.rs) 交出 `DeviceGrant`（BAR + 连续 DMA 块 + MSI-X 参数，不含设备语义），内核**不再有 NVMe 专属代码**，队列布局与设备协议都回到驱动域 —— 驱动还可用 `SYS_DEVICE_CONFIG_READ` 自行解析自己那台设备的 PCI 能力，MSI-X 表在别的 BAR 上时内核按 `BIR` 另映射给驱动。**设备管理器 1B**：`devmgr_srv`（域 28）提供内核授权设备的只读注册表（`dev.list`/`dev.info`，40 字节 `DeviceRec`）；**通用 DMA 池 1C**：`SYS_DMA_ALLOC/FREE` + `Capability::Dma`（物理连续、零初始化、按域配额、域退出自动回收） |
+| 用户态文件系统 | ✅ 部分 | FAT32（含 VFAT 长名）、tmpfs、原创 **MorionFS v9**（COW + 快照 + 空闲位图/空间回收 + 大文件间接块 + 变长目录项/长名 + 节点元数据 + inode 号间接层/硬链接/软链接 + **按卷几何格式化** + **显式格式化 `mkfs.mfs`、多卷与主卷切换** + **Principal/Grant 身份模型**（owner principal + 卷级 grant 表，无 uid/gid）+ 从 MFS8 的 `mfs.migrate`；容量 ≈127 GiB）、ext2（读 + 有限写）、exFAT（读 + 写，支持大容量/大簇卷） |
 | 分区 / 卷层 | ✅ 已跑通 | block_srv 解析各盘 **MBR/GPT** 分区表 → 卷表，按卷首签名探测 FS 类型；**也能写分区表**（`part.create/del/wipe/reload`：建/删分区、清空、重读，GPT 与 MBR 都支持）；`dev` 已升级为「卷号」，块层支持多页 DMA（单命令 ≤ 128 KiB）；**块层只读扇区缓存 + 顺序预读**（4 KiB/行 × 240 行 = 960 KiB，键含卷号、写穿透 + 按区间失效，对上层透明；实测回归命中率 ≈80%）；**多卷挂载**：同类的额外卷自动挂到 `/usb<卷号>`，一份代码可同时服务多块盘，为读真实 U 盘分区铺路；**02b-2**：驱动侧批量提交 + 等完成（`nvme_batch_rw` 一次敲铃发 K 条 SQE 再统一等 K 个 CQE + `BLOCK_OP_BATCH_READ/WRITE` 协议 + MFS 写回 16 页暂存窗）→ 全量回归 258 s → 133 s；**02b-2 续**：完成路径默认轮询（`NVME_POLL_FIRST`）+ 时钟 tick 100→500 Hz → 再降到 **33 s（3.6×）**；**1000 Hz**：修掉启动期 sender/receiver 握手竞态后 tick 500→1000 Hz → **23 s**（较 02b-2 前 258 s 共约 11×） |
-| Shell 与统一目录树 | ✅ 已跑通 | `help/echo/uname/version/pwd/ls/cat/run/wget/net/ping/ping6/dns/wifi/lspci/dmesg/cd/mkdir/touch/rm/mv/ln/ln -s/chmod/chown/truncate/stat/lstat/readlink/mkfs.mfs/mfs.primary/mfs.snap/mfs.snaps/mfs.rollback/mfs.gc/mfs.fsck/mfs.sync/df/part.create/part.del/part.wipe/part.reload/clear/poweroff/reboot`（`ls -l` 长格式，软链接显示为 `l`；`dmesg` 支持 `-d/-a/-g/path` 与 `Ctrl+C` 中止；`uname`/`version` 经 `SYS_UNAME` 报告版本串）；多文件系统经挂载层拼成单根 `/`，支持运行时挂载 |
+| Shell 与统一目录树 | ✅ 已跑通 | `help/echo/uname/version/pwd/ls/cat/run/wget/net/ping/ping6/dns/wifi/lspci/dmesg/cd/mkdir/touch/rm/mv/ln/ln -s/grant/revoke/grants/truncate/stat/lstat/readlink/mkfs.mfs/mfs.primary/mfs.migrate/mfs.snap/mfs.snaps/mfs.rollback/mfs.gc/mfs.fsck/mfs.sync/df/part.create/part.del/part.wipe/part.reload/clear/poweroff/reboot`（`ls -l` 显示类型 + owner principal + 权利，软链接显示为 `l`；`chmod`/`chown` 已删除 —— 授权走 `grant`/`revoke`；`dmesg` 支持 `-d/-a/-g/path` 与 `Ctrl+C` 中止；`uname`/`version` 经 `SYS_UNAME` 报告版本串）；多文件系统经挂载层拼成单根 `/`，支持运行时挂载 |
 | 图形 / GUI | 🚧 进行中 | **G1** 帧缓冲交用户态 `gfx_srv`（域 15）独占：新增 `Capability::Fb` + `SYS_FB_INFO/MAP/TAKEOVER`，接管后内核终端不再写屏（输出只留 COM1）。**G2** 绘制原语 `fill/rect/blit` + 共享表面 + 客户端库 [`libmorion::gfx`](./user/libmorion/src/gfx.rs)；`blit` 拷完**回读帧缓冲**校验通过才回成功（自测 GS-1，已肉眼确认画面）。**G3a** 文本渲染外移：字库（ASCII 8×16 + 汉字 16×16 `cjk.bin` ≈276 KB）与终端状态（光标/换行/滚动/清屏，按**显示列**排版）从内核搬到 [`gfx/`](./user/srv/src/gfx/)，新协议 `GFX_OP_TEXT/CLEAR/MOVE/QUERY`，落笔**逐像素写后回读**校验（自测 GT-1 断言 ASCII 5 列 / 汉字 10 列）。**G3b** shell 输出上屏：新增 `SYS_CONSOLE_READY(47)`，`libmorion` 的打印出口 `sink()` 支持按进程**镜像**一份到屏幕控制台（只有 shell 开），shell 的横幅/中文欢迎语/命令输出同时进串口与屏幕。**G3c** 内核卸掉汉字字库（−276 KB，内核 ELF 347 KB → 69 KB），终端降为 ASCII + 豆腐块，汉字渲染只在用户态。**G4** 输入搬出内核：新增 `SYS_KEY_PUSH(48)/SYS_KEY_READ(49)` 键字节队列（内核只做搬运），行编辑/回显落客户端库 `morion::console::readline`，内核侧输入机件全部删除、终端降为只输出。**G6** 服务自愈：`ipc::call` 不再永久挂起（超时 + 目标无存活任务即失败）+ 帧缓冲登记内核保留区间 + 重启丢弃目标邮箱旧请求 + 客户端重建共享会话 + `gfx_srv` 纳入 init 监督（自测 GS-2）。内核文本控制台仅剩引导期与 panic 输出 |
-| 网络 / 虚拟化 / 飞地 / 包管理 | 🚧 进行中 | **网络**：`net_srv` virtio-net 驱动已跑通；协议栈已拆成独立 `netstack_srv`（域 21，TCP/IP + socket 服务 + 端口能力门禁），并接入第二/第三台真网卡 `e1000e_srv`(22) / `e1000_srv`(24)、无线 `wifi_srv`(25) 与客户机内建 `httpd_srv`(23)；**飞地**：IOMMU/VT-d 硬件隔离已做（E1c 起目标设备窗口受限、越界 DMA 被拒并留证），飞地管理器 E2/E3 未做；**虚拟化与包管理**：设计已定，尚无实现 |
+| 网络 / 虚拟化 / 飞地 / 包管理 | 🚧 进行中 | **网络**：`net_srv` virtio-net 驱动已跑通；协议栈已拆成独立 `netstack_srv`（域 21，TCP/IP + socket 服务 + 端口能力门禁），并接入第二/第三台真网卡 `e1000e_srv`(22) / `e1000_srv`(24)、无线 `wifi_srv`(25) 与客户机内建 `httpd_srv`(23)；**飞地**：IOMMU/VT-d 硬件隔离已做（E1c 起目标设备窗口受限、越界 DMA 被拒并留证），飞地管理器 E2/E3 未做；**虚拟化**：设计已定，尚无实现；**包管理**：内容寻址 store、`.mpk` 构建/安装、代际、原子 switch/rollback、引用 GC、`/mfs/apps` 激活已落地（远程仓库/签名待做） |
 | 面向系统 AI 的能力接口 | 📐 已定规范 | 应用如何把功能暴露给系统 AI 见 [docs/app-dev-guide.md](./docs/app-dev-guide.md) 第 9 节 |
 
 > 快速上手：构建与运行命令见 [docs/commands.md](./docs/commands.md)；
 > 内核与接口速查见 [docs/dev-reference.md](./docs/dev-reference.md)；
 > 应用开发（含 AI 可调用能力）见 [docs/app-dev-guide.md](./docs/app-dev-guide.md)；
 > 文件系统路线见 [docs/roadmap-fs.md](./docs/roadmap-fs.md)；
-> 驱动与飞地路线见 [docs/roadmap-driver.md](./docs/roadmap-driver.md)。
+> 驱动与飞地路线见 [docs/roadmap-driver.md](./docs/roadmap-driver.md)；
+> **哪些还没测**见 [docs/verification-backlog.md](./docs/verification-backlog.md)。
 
 ---
 
@@ -150,13 +151,14 @@
 
 | 服务 | 职责 | 状态 |
 |------|------|------|
-| 文件系统服务 | FAT32（含 VFAT 长名）、tmpfs、原创 MorionFS、ext2（读 + 有限写）、exFAT（读 + 写）、ISO9660（只读，安装介质），通过 libvfs 统一接口 | ✅ 已实现（ext2 读 + 有限写 / exFAT 读写 / ISO9660 只读） |
+| 文件系统服务 | 原创 **MorionFS v9**（主卷，含 Principal/Grant 身份模型，无 uid/gid）、FAT32（含 VFAT 长名）、tmpfs、ext2（读 + 有限写）、exFAT（读 + 写）、ISO9660（只读，安装介质），通过 libvfs 统一接口 | ✅ 已实现（ext2 读 + 有限写 / exFAT 读写 / ISO9660 只读） |
 | 设备服务 | 块设备（NVMe / virtio-blk / AHCI-SATA / xHCI-USB 驱动）、键盘驱动、中断分发 | ✅ 部分实现 |
+| 设备管理器 | `devmgr_srv`（域 28）：内核授权设备注册表、40 字节 `DeviceRec`、仅 owner 可 claim/release、手动 `rescan` + `added` 事件队列、`dev.list/info/status/claim/release/rescan/events`；claim 持久化与 `removed` 事件待做 | 🚧 进行中 |
 | Shell 服务 | 命令行解释器 + 统一目录树 / 运行时挂载 | ✅ 已实现 |
-| 网络协议栈 | TCP/IP 用户态实现，支持零拷贝共享内存 | ⏳ 规划中 |
+| 网络协议栈 | `netstack_srv`（域 21）TCP/IP + socket 服务、`net_srv` virtio-net、e1000e/e1000/r8169、客户机内建 httpd | ✅ 部分实现（TCP 子集，无拥塞控制） |
 | 安全/审计服务 | 认证、策略引擎、入侵检测 | ⏳ 规划中 |
 | 飞地管理器 | 飞地生命周期、日志流、迁移与暂停 | ⏳ 规划中 |
-| 包管理器 | Nix 风格声明式构建、原子切换、版本回滚 | ⏳ 规划中 |
+| 包管理器 | Nix 风格 store、`.mpk` 构建/安装、代际、原子 switch/rollback、引用 GC、`/mfs/apps` 激活 | ✅ 部分实现（远程仓库/签名待做） |
 | GUI 服务 | 亚克力半透明风格桌面环境，高度可自定义（`gfx_srv` 帧缓冲 / 文本控制台 / 绘制原语已实现，桌面环境未开始） | 🚧 进行中 |
 | 音频 / 输入法 / 容器 / 时间 / 电源 / 日志 / 配置服务 | 系统基础支撑 | ⏳ 规划中 |
 | AI 能力注册 / 网关服务 | 应用能力注册与发现、AI 调用鉴权与审计 | 📐 规范已定（见 [app-dev-guide.md](./docs/app-dev-guide.md) 第 9 节） |

@@ -107,7 +107,9 @@ impl Decoder {
         if sc == 0x00 || sc == 0xFF {
             return;
         }
-        if self.first {
+        // 只对真正的按下码(sc < 0x60)报「输入通路已活」—— 0xFA(键盘 ACK)/释放码/
+        // E0 扩展前缀都不算, 免得把 0xF4 的应答误报成"能打字了"。
+        if self.first && sc < 0x60 {
             self.first = false;
             println("kbd: first scancode received (input path alive)");
         }
@@ -225,6 +227,113 @@ impl Ps2Port for KernelPs2 {
     }
 }
 
+/// 等 i8042 输入缓冲空（可以写命令/数据）。
+fn wait_input_empty() {
+    let mut guard = 0u32;
+    while sys_port_in8(PS2_STATUS) & 0x02 != 0 && guard < 1_000_000 {
+        guard += 1;
+        core::hint::spin_loop();
+    }
+}
+
+/// 把输出缓冲里残留的字节读干净（自检结果、上一条 ACK、鼠标包）。
+fn flush_output() {
+    let mut i = 0;
+    while i < 32 {
+        let st = sys_port_in8(PS2_STATUS);
+        if st == u8::MAX || st & PS2_OBF == 0 {
+            break;
+        }
+        let _ = sys_port_in8(PS2_DATA);
+        i += 1;
+    }
+}
+
+/// 写 i8042 控制器命令口（0x64）。
+fn controller_cmd(cmd: u8) {
+    wait_input_empty();
+    sys_port_out8(PS2_STATUS, cmd);
+}
+
+/// 写键盘数据口（0x60）。
+fn keyboard_write(data: u8) {
+    wait_input_empty();
+    sys_port_out8(PS2_DATA, data);
+}
+
+/// 有界等待一个**来自键盘**的输出字节（跳过 AUX 字节）。
+fn keyboard_read() -> Option<u8> {
+    let mut guard = 0u32;
+    while guard < 2_000_000 {
+        let st = sys_port_in8(PS2_STATUS);
+        if st != u8::MAX && st & PS2_OBF != 0 {
+            let b = sys_port_in8(PS2_DATA);
+            if st & PS2_AUX == 0 {
+                return Some(b);
+            }
+        }
+        guard += 1;
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// 完整的 i8042 键盘初始化：Linux `atkbd` 的同款序列。
+///
+/// 只发 `0xAE + 0xF4` 在真机上不够：固件可能把配置字节里的 **translation(bit6)**
+/// 关掉（我们收到的是 set 2 码，却按 set 1 解码），或把 **键盘时钟(bit4)** 禁止。
+/// 真机实测：按键只来一个字节、之后 OBF 永远为 0，`status=0x20`。
+fn keyboard_controller_init() {
+    // 1. 先关键盘口，清残留。
+    controller_cmd(0xAD);
+    flush_output();
+
+    // 2. 读配置字节；读不到就用常见默认值 0x45。
+    let mut cfg = 0x45u8;
+    let mut tries = 0;
+    while tries < 3 {
+        controller_cmd(0x20);
+        if let Some(v) = keyboard_read() {
+            cfg = v;
+            break;
+        }
+        tries += 1;
+    }
+
+    // 3. 开键盘中断(bit0)、开 translation(bit6)、清键盘时钟禁止(bit4)。
+    //    保留 bit1（鼠标中断）与其它位。
+    cfg |= 0x01 | 0x40;
+    cfg &= !0x10;
+    controller_cmd(0x60);
+    keyboard_write(cfg);
+    flush_output();
+
+    // 4. 打开键盘口，再发 0xF4(Enable Scanning)，等 ACK 0xFA。
+    controller_cmd(0xAE);
+    let mut ok = false;
+    tries = 0;
+    while tries < 3 {
+        keyboard_write(0xF4);
+        if keyboard_read() == Some(0xFA) {
+            ok = true;
+            break;
+        }
+        tries += 1;
+    }
+    flush_output();
+
+    print("kbd: controller init cfg=0x");
+    print_hex(cfg as u64);
+    print(if ok { " scan=on" } else { " scan=no-ack" });
+    println("");
+}
+
+/// 只重发 `0xF4`：运行期自恢复用（不再改配置字节，避免打断鼠标）。
+fn enable_scanning() {
+    keyboard_write(0xF4);
+    let _ = keyboard_read();
+}
+
 /// 域 4 — 用户态键盘驱动: 注册接收 IRQ1, 循环取 scancode, 解码成字节推进内核键队列。
 ///
 /// **G4 起内核不解释按键**: 这里只做 scancode → 字节的翻译 —— 可打印字符按 shift 状态取
@@ -264,11 +373,15 @@ pub fn run() {
     let mut mouse_events = 0u64;
     let mut evs = [InputEvent::Motion { dx: 0, dy: 0 }; 8];
 
+    // 鼠标初始化会重写配置字节；键盘初始化放在它之后，确保 translation / 时钟位
+    // 最终是我们要的值。此时还没注册 IRQ1，控制器响应字节不会被内核中断抢走。
+    keyboard_controller_init();
+
     if sys_register_irq(1) != 1 {
         println("kbd: register irq1 FAILED");
         return;
     }
-    println("kbd: irq1 registered, waiting for scancodes (press a key)");
+    println("kbd: irq1 registered + scanning enabled, waiting for scancodes (press a key)");
 
     let mut dec = Decoder::new();
     let mut idle_ms = 0u64;
@@ -289,8 +402,12 @@ pub fn run() {
             if tag == u64::MAX {
                 break;
             }
-            dec.feed(tag as u8);
-            got = true;
+            // 内核已过滤伪中断，这里再兜一层：0x00 / 0xFF 不是合法按键，
+            // 不能算「有输入」，否则 5 s / 60 s 诊断会被无限重置成刷屏。
+            if tag != 0 && tag != 0xFF {
+                dec.feed(tag as u8);
+                got = true;
+            }
         }
 
         // 路径 2: 直接轮询 i8042。**AUX（鼠标）字节留给下面的鼠标驱动** ——
@@ -299,7 +416,7 @@ pub fn run() {
         let st = sys_port_in8(PS2_STATUS);
         if st != u8::MAX && st & PS2_OBF != 0 && st & PS2_AUX == 0 {
             let b = sys_port_in8(PS2_DATA);
-            if b != u8::MAX {
+            if b != u8::MAX && b != 0 && b != 0xFF {
                 dec.feed(b);
                 got = true;
             }
@@ -318,6 +435,8 @@ pub fn run() {
 
         if got {
             idle_ms = 0;
+            // 注意：这里**不重置** diag_at。鼠标/伪中断也会让 `got` 变 true，
+            // 一重置就会每 5 s 打一次“no key in 5s”，把 shell 输出顶出屏幕。
             continue;
         }
 
@@ -325,7 +444,7 @@ pub fn run() {
         // 真机上"按键毫无反应"时, 这行能区分三种情况: 没有 i8042 (status=255)、
         // IRQ 没投递但轮询可用、以及键盘本身没信号。5 s 打一次, 60 s 再打一次
         // (后者通常落在屏幕最后几行, 不翻页也看得见)。
-        if idle_ms == diag_at {
+        if idle_ms >= diag_at {
             print("kbd: no key in ");
             print_u64(idle_ms / 1000);
             print("s - i8042 status=");
@@ -333,6 +452,15 @@ pub fn run() {
             println(" (255 = no controller)");
             if diag_at == 5000 {
                 diag_at = 60000;
+            } else {
+                // 60 s 仍无键: 再踢一次「控制器接口 + 扫描使能」, 给固件把键盘留在
+                // 禁用态的机器一次自恢复机会(不必重刷镜像就能救回输入)。
+                // 之后就**不再重复打印**: 没有外接键盘的笔记本/一体机上这条日志
+                // 每分钟刷一次纯属噪音 (真机实测把 shell 输出顶出屏幕)。
+                sys_port_out8(PS2_STATUS, 0xAE);
+                enable_scanning();
+                println("kbd: re-issued 0xAE + 0xF4 (scanning re-enabled)");
+                diag_at = u64::MAX;
             }
         }
         sys_sleep(5);

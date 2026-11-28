@@ -373,6 +373,9 @@ pub extern "C" fn kernel_main() -> ! {
     // 域 28 — devmgr_srv (设备管理器 1B): 只读设备注册表, 经 SYS_DEVICE_ENUM 枚举
     // 内核已授权的设备并向用户态提供列表/详情 IPC; 不做 claim / 热插拔 / 持久化。
     let devmgr_domain = domain::create();
+    // 域 29 — input_srv (输入事件服务骨架, IN-1): 事件环 + 修饰键状态 + 焦点路由。
+    // 为 GUI 输入铺路 —— 内核键队列只是驱动侧临时来源, 事件/焦点由本服务统一管理。
+    let input_domain = domain::create();
 
     // 初始化 IPC 邮箱、能力表与分页器映射 (数量 = 引导域数量)。
     // 用 `BOOT_DOMAINS` 而不是字面量: 这些表按**域 id 下标**访问, 建域数与表长度必须一致,
@@ -382,8 +385,9 @@ pub extern "C" fn kernel_main() -> ! {
     cap::init(boot_domains);
     net::init();
     pager::init(boot_domains, pager_domain);
-    // 注意: 域 26 (r8169_srv)、域 27 (hda_srv) 与域 28 (devmgr_srv) 都在
-    // `BOOT_DOMAINS`(29) 内, 三张按域 id 索引的表已由上面的 init 覆盖, 无需再单独补行。
+    // 注意: 域 26 (r8169_srv)、域 27 (hda_srv)、域 28 (devmgr_srv) 与域 29
+    // (input_srv) 都在 `BOOT_DOMAINS`(30) 内, 三张按域 id 索引的表已由上面的 init 覆盖,
+    // 无需再单独补行。
 
     // 授权: sender 可向 receiver 发送 + 共享内存。
     cap::grant(sender_domain, cap::Capability::SendTo(receiver_domain));
@@ -510,8 +514,10 @@ pub extern "C" fn kernel_main() -> ! {
     cap::grant(mfs_domain, cap::Capability::IoPort(0x70, 2));
     cap::grant(exfat_domain, cap::Capability::IoPort(0x70, 2));
     // 授权: shell 可直接让 block_srv 改分区表 (shell 的 `part.*` 命令)。分区表写入只用块
-    // 服务自己的暂存页, 不需要共享缓冲, 故只给 SendTo。
+    // 服务自己的暂存页, 故只给 SendTo; 另需 MapInto —— `mount` 命令要把结果页共享给
+    // block_srv 才能读回卷表 (VolumeDesc 数组经调用方共享页回传)。
     cap::grant(shell_domain, cap::Capability::SendTo(block_domain));
+    cap::grant(shell_domain, cap::Capability::MapInto(block_domain));
     // 授权 (N8.2): shell 的网络命令 (`wget`) 经 netstack 用 socket; 端口能力覆盖客户端源端口,
     // 共享页用于收发负载 (SendTo + MapInto)。
     cap::grant(shell_domain, cap::Capability::SendTo(netstack_domain));
@@ -548,7 +554,13 @@ pub extern "C" fn kernel_main() -> ! {
                 msix_vectors: 3,
                 label: "nvme",
             });
-            video::print("[OK] NVMe controller BAR0=0x");
+            video::print("[OK] NVMe controller at ");
+            video::print_u64(bus as u64);
+            video::print(":");
+            video::print_u64(dev as u64);
+            video::print(".");
+            video::print_u64(func as u64);
+            video::print(" BAR0=0x");
             video::print_hex(bar0);
             video::println("");
         }
@@ -748,6 +760,14 @@ pub extern "C" fn kernel_main() -> ! {
             };
             n += 1;
         }
+        // USB 网络共享（手机 USB tethering）走 xhci_srv（域 19）；启动时可能还没插手机，
+        // 协议栈对 down 链路会周期性重试，插入后自动 DHCP。
+        nics[n] = net::NicEntry {
+            domain: xhci_domain,
+            io_vaddr: net::nic_io_vaddr(n as u64),
+            kind: net::NIC_KIND_USB,
+        };
+        n += 1;
         net::publish_nic_table(netstack_domain, &nics[..n]);
         video::print("[OK] NIC table published to netstack: nics=");
         video::print_u64(n as u64);
@@ -835,9 +855,9 @@ pub extern "C" fn kernel_main() -> ! {
                 func: d.func,
                 bar_paddr: bar0,
                 bar_pages: 4,
-                // 24 页：控制器级页 + 最多 5 页 scratchpad + 2 组 slot 页
-                // （每组 devctx/EP0/Bin/Bout/data 各 1 页）。
-                dma_pages: 24,
+                // 46 页：控制器级页 + 最多 5 页 scratchpad + 6 组 slot 页
+                // （每组各 1 页）+ USB 网络共享的 RX/TX/notify 环 3 页。
+                dma_pages: 46,
                 msix_vectors: 0,
                 label: "xhci",
             },
@@ -902,6 +922,12 @@ pub extern "C" fn kernel_main() -> ! {
     // (SendTo + MapInto) 与其它网卡完全相同; 协议栈上层 socket API 不变。
     cap::grant(netstack_domain, cap::Capability::SendTo(r8169_domain));
     cap::grant(netstack_domain, cap::Capability::MapInto(r8169_domain));
+    // USB 网络共享：协议栈与 xhci_srv（域 19）之间的帧级链路。
+    cap::grant(netstack_domain, cap::Capability::SendTo(xhci_domain));
+    cap::grant(netstack_domain, cap::Capability::MapInto(xhci_domain));
+    // 反向单向通知：USB 网卡配置好之后，xhci_srv 主动告诉协议栈「链路就绪」，
+    // 协议栈因此不必周期性同步探活（那会在驱动枚举时把 shell 一起卡住）。
+    cap::grant(xhci_domain, cap::Capability::SendTo(netstack_domain));
 
     // 授权 (N8.2 拆分): httpd_srv (域 23) 经 netstack 用 TCP 原语 (SendTo + MapInto), 并持
     // 一条 `Net(80)` 端口能力 —— 监听 :80 时协议栈会用 `SYS_NET_OWNER` 核对归属, 越权不可伪造。
@@ -925,6 +951,16 @@ pub extern "C" fn kernel_main() -> ! {
     cap::grant(devmgr_domain, cap::Capability::DeviceAdmin);
     cap::grant(shell_domain, cap::Capability::SendTo(devmgr_domain));
     cap::grant(shell_domain, cap::Capability::MapInto(devmgr_domain));
+
+    // 授权 (输入事件服务骨架, IN-1): shell 与 app 可向 input_srv 发请求 + 共享结果页
+    // (STATUS/POLL/SET_FOCUS); gfx_srv 持 SendTo/MapInto 以备将来做窗口焦点路由
+    // (窗口管理器把焦点域切给前台窗口)。
+    cap::grant(shell_domain, cap::Capability::SendTo(input_domain));
+    cap::grant(shell_domain, cap::Capability::MapInto(input_domain));
+    cap::grant(app_domain, cap::Capability::SendTo(input_domain));
+    cap::grant(app_domain, cap::Capability::MapInto(input_domain));
+    cap::grant(gfx_domain, cap::Capability::SendTo(input_domain));
+    cap::grant(gfx_domain, cap::Capability::MapInto(input_domain));
 
     // 逐个加载服务 ELF 并起任务 (E3b: 镜像来自引导器交来的**模块表** —— 引导器已把它们
     // 读进 `LOADER_DATA` 页, 那些帧不在内核帧分配器的空闲池里, 故生命周期与内核一致)。

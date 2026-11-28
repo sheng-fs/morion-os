@@ -18,7 +18,7 @@
 
 use crate::common::*;
 use libdevice::grant::DeviceGrant;
-use libdevice::mmio::{fence, rd32, rd8, wr32, wr64};
+use libdevice::mmio::{fence, rd32, rd64, rd8, wr32, wr64, wr8};
 use morion::syscall::*;
 
 const PAGE: u64 = 4096;
@@ -48,6 +48,8 @@ const CMD_RS: u32 = 1 << 0;
 const CMD_HCRST: u32 = 1 << 1;
 const STS_HCH: u32 = 1 << 0;
 const STS_CNR: u32 = 1 << 11;
+/// Host Controller Error：控制器进入错误态后 RS 会被自动清 0，只有 HCRST 能清它。
+const STS_HCE: u32 = 1 << 12;
 
 // xHCI 扩展能力: "USB Legacy Support" (xECP id = 1)
 /// xECP id = 1 即 "USB Legacy Support"。
@@ -161,13 +163,13 @@ fn trb_cc(t: &Trb) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// DMA 页布局（内核授权 24 页；每页 4 KiB）
+// DMA 页布局（内核授权 44 页；每页 4 KiB）
 //
 // 0..12 控制器级（ERST / 事件环 / 命令环 / DCBAA / 输入上下文 / BOT / scratchpad
-// 数组 + 最多 5 页 scratchpad），12..22 两组 slot 页（每组 devctx + EP0 + Bin + Bout +
-// data 各 1 页），22..24 预留。真机 scratchpad = 2（占页 7、8）。
+// 数组 + 最多 5 页 scratchpad），12..42 六组 slot 页（每组 devctx + EP0 + Bin + Bout +
+// data 各 1 页），42..44 预留。真机 scratchpad = 2（占页 7、8）。
 // ---------------------------------------------------------------------------
-const DMA_PAGES: u64 = 24;
+const DMA_PAGES: u64 = 46;
 const ERST_PAGE: u64 = 0;
 const EVT_PAGE: u64 = 1;
 const CMD_PAGE: u64 = 2;
@@ -177,13 +179,16 @@ const BOT_PAGE: u64 = 5;
 const SCRATCH_ARR_PAGE: u64 = 6;
 const SCRATCH_PAGE0: u64 = 7; // 7..12 共 5 页作 scratchpad（真机 2）
 
-/// 每台控制器最多同时保留的 slot 数（一个存储 + 一个 HID）。
-const SLOT_GROUPS: usize = 2;
-const SLOT_DEVCTX_PAGES: [u64; SLOT_GROUPS] = [12, 17];
-const SLOT_EP0_PAGES: [u64; SLOT_GROUPS] = [13, 18];
-const SLOT_BIN_PAGES: [u64; SLOT_GROUPS] = [14, 19];
-const SLOT_BOUT_PAGES: [u64; SLOT_GROUPS] = [15, 20];
-const SLOT_DATA_PAGES: [u64; SLOT_GROUPS] = [16, 21];
+/// 每台控制器最多同时保留的设备数（Hub 自己 + 下游设备共享这 6 组页）。
+///
+/// 真机上一台控制器常见「根端口一个 Hub + Hub 下 U 盘 + 键盘」，2 组页不够；
+/// 6 组 = 1 个 Hub + 最多 5 台下游设备，且每组 5 页正好落在 44 页 DMA 块内。
+const SLOT_GROUPS: usize = 6;
+const SLOT_DEVCTX_PAGES: [u64; SLOT_GROUPS] = [12, 17, 22, 27, 32, 37];
+const SLOT_EP0_PAGES: [u64; SLOT_GROUPS] = [13, 18, 23, 28, 33, 38];
+const SLOT_BIN_PAGES: [u64; SLOT_GROUPS] = [14, 19, 24, 29, 34, 39];
+const SLOT_BOUT_PAGES: [u64; SLOT_GROUPS] = [15, 20, 25, 30, 35, 40];
+const SLOT_DATA_PAGES: [u64; SLOT_GROUPS] = [16, 21, 26, 31, 36, 41];
 
 /// 每条环的 TRB 数（末位留作 Link TRB，故可用 63 个）。
 const RING_TRBS: usize = 64;
@@ -224,6 +229,18 @@ impl Ring {
             enq: 0,
             pcs: true,
         };
+        // 槽位页会被不同设备复用：先把整条环清零，避免残留 TRB 的 cycle/param
+        // 让 xHC 把 Configure Endpoint 的新环判成 **Invalid TR Dequeue Pointer (cc=17)**。
+        let zero = Trb {
+            param: 0,
+            status: 0,
+            control: 0,
+        };
+        for i in 0..RING_TRBS {
+            unsafe {
+                core::ptr::write_volatile((va + (i * 16) as u64) as *mut Trb, zero);
+            }
+        }
         r.write_link();
         r
     }
@@ -315,6 +332,10 @@ struct Xhci {
     db: u64,
     dma_va: u64,
     dma_pa: u64,
+    /// PCI 位置：同一 `bus/dev` 的不同 `func` 可能属于同一 USB4 路由器。
+    bus: u8,
+    dev: u8,
+    func: u8,
 
     cmd: Ring,
     evt: EventRing,
@@ -346,6 +367,39 @@ struct Xhci {
     port_ccs: [u32; 8],
     /// 是否已拍下端口基线（首次热插拔轮询时惰性完成，不改变启动路径）。
     hotplug_synced: bool,
+    /// 根端口抖动计数与静默期：防止一个坏口把 xhci 拖进重枚举风暴。
+    hotplug_churn: u8,
+    hotplug_quiet: u16,
+    /// 热插拔轮询节拍与「该端口冷却到哪个 tick」。
+    ///
+    /// 枚举失败（例如手机处在 MTP/充电模式，类描述符不是存储/HID/网络）后，
+    /// 同一端口先冷却 400 个轮询周期；否则设备每断开重连一次就重新寻址一遍，
+    /// 真机上会把 xhci 和键盘输入一起拖死。
+    hotplug_tick: u64,
+    port_cooldown: [u64; 32],
+    /// 每个根端口连续枚举失败的次数（成功后清零），用于指数退避：
+    /// 400 / 800 / 1600 / 3200 / 6400 个轮询周期。
+    port_fail: [u8; 32],
+    /// 「已寻址但无法投入使用」的设备所在根端口位图（bit = 端口号 - 1）。
+    ///
+    /// 这类设备的 slot **故意不禁用、分组故意不释放**：主机把它留在「已寻址」状态后
+    /// 就不再碰它。禁用 slot 会让设备掉线并重新枚举 —— 真机上正是这一下让 Android 判定
+    /// USB 不稳而自动关掉 USB 网络共享，同时形成「断开-重连-复位」风暴拖死键盘输入。
+    /// 只有设备真的断开（ccs=0）时才禁用 slot、释放分组，给下一个设备/新 USB 模式让路。
+    port_held: u32,
+    /// 被保住的 slot id（每端口一项；仅在对应 port_held 位置位时有效）。
+    port_held_slot: [u8; 32],
+    /// 被保住的分组号（同上）。
+    port_held_group: [u8; 32],
+    /// 传输等待上限（ms）。启动普查用 2 s；热插拔枚举临时收紧，避免坏设备
+    /// 让 xhci 在 `GET_DESCRIPTOR` 上连续等 2 s×N，把键盘输入一起饿死。
+    io_timeout_ms: u32,
+    /// 根端口 → USB 协议（1 = USB2，2 = USB3），由 Supported Protocol 能力填充。
+    ///
+    /// 这是 xHCI 能告诉我们的**连接器数据面**信息：一个 Type-C 口通常对应一对
+    /// USB2/USB3 根端口。CC 极性、PD 合约与 Alt Mode 不在 xHCI 里，见
+    /// `docs/roadmap-driver.md` 的 Type-C 边界说明。
+    proto: [u8; 256],
 }
 
 /// 一台已寻址设备（slot）的私有状态：上下文快照、三条传输环与私有数据页。
@@ -369,6 +423,10 @@ struct Slot {
     bulkout_mps: u16,
     data_va: u64,
     data_pa: u64,
+    /// RNDIS 控制响应的中断 IN 环（只有 USB 网络共享用；占控制器第 44 页）。
+    notify: Option<Ring>,
+    notify_dci: u32,
+    notify_mps: u16,
 }
 
 impl Slot {
@@ -389,6 +447,9 @@ impl Slot {
             bulkout_mps: 512,
             data_va: va(SLOT_DATA_PAGES[group]),
             data_pa: pa(SLOT_DATA_PAGES[group]),
+            notify: None,
+            notify_dci: 0,
+            notify_mps: 0,
         }
     }
 }
@@ -571,7 +632,8 @@ impl Xhci {
         let mut spins = 0u32;
         // iters 上限按「超时毫秒数 × 每毫秒自旋预算」放宽，避免自旋把总等待时间
         // 提前截断（真正的超时判据仍是 ticks）。
-        while ticks < POLL_MAX && iters < POLL_MAX * SPIN_BUDGET + 10_000 {
+        let budget = self.io_timeout_ms;
+        while ticks < budget && iters < budget * SPIN_BUDGET + 10_000 {
             iters += 1;
             match self.evt.poll(erdp) {
                 Some(e) => {
@@ -654,7 +716,11 @@ impl Xhci {
             sys_sleep(1);
             t += 1;
         }
-        rd32(self.op + OP_USBSTS) & STS_CNR == 0
+        let sts = rd32(self.op + OP_USBSTS);
+        if sts & STS_HCE != 0 {
+            println("xhci: HCRST left HCE set (controller reports host error)");
+        }
+        sts & STS_CNR == 0
     }
 
     /// 让 USBCMD.RS=1 并等 HCH 清零（进入运行）。
@@ -665,6 +731,166 @@ impl Xhci {
         while rd32(self.op + OP_USBSTS) & STS_HCH != 0 && t < POLL_MAX {
             sys_sleep(1);
             t += 1;
+        }
+        let sts = rd32(self.op + OP_USBSTS);
+        if sts & STS_HCH != 0 {
+            print("xhci: start FAILED (halted) USBCMD=0x");
+            print_hex(rd32(self.op + OP_USBCMD) as u64);
+            print(" USBSTS=0x");
+            print_hex(sts as u64);
+            println("");
+        }
+    }
+
+    /// 控制器做完 HCRST 后重新编程环与运行位。
+    ///
+    /// HCRST 会清 CRCR/DCBAAP/CONFIG，但**不会**清我们自己 DMA 页里的内容（scratchpad
+    /// 数组仍然有效），所以只需重写寄存器与两条环的软件游标。
+    fn reinit_after_reset(&mut self) -> bool {
+        self.cmd = Ring::new(self.dma_va + CMD_PAGE * PAGE, self.dma_pa + CMD_PAGE * PAGE);
+        self.evt.deq = 0;
+        self.evt.ccs = true;
+        wr32(self.op + OP_USBSTS, 0x105C);
+        let erst_va = self.dma_va + ERST_PAGE * PAGE;
+        let erst_pa = self.dma_pa + ERST_PAGE * PAGE;
+        wr32(self.rt + RT_IR0 + IR_ERSTSZ, 1);
+        wr64(erst_va, self.evt.pa);
+        wr64(erst_va + 8, RING_TRBS as u64 & 0xFFFF);
+        wr64(self.rt + RT_IR0 + IR_ERSTBA, erst_pa);
+        wr64(self.rt + RT_IR0 + IR_ERDP, self.evt.pa | ERDP_EHB);
+        wr64(self.op + OP_DCBAAP, self.dcbaa_pa);
+        let cfg = rd32(self.op + OP_CONFIG);
+        wr32(self.op + OP_CONFIG, (cfg & !0xFF) | self.max_slots);
+        let crcr_want = self.cmd.pa | 1;
+        wr64(self.op + OP_CRCR, crcr_want);
+        let crcr_got = rd64(self.op + OP_CRCR);
+        if crcr_got != crcr_want {
+            print("xhci: re-init CRCR write lost: want=0x");
+            print_hex(crcr_want);
+            print(" read=0x");
+            print_hex(crcr_got);
+            println("");
+        }
+        self.start();
+        rd32(self.op + OP_USBSTS) & STS_HCH == 0
+    }
+
+    /// 打印控制器与两条环的关键寄存器（命令超时时唯一的现场证据）。
+    fn dump_state(&self, why: &str) {
+        print("xhci: cmd-timeout (");
+        print(why);
+        print(") USBCMD=0x");
+        print_hex(rd32(self.op + OP_USBCMD) as u64);
+        print(" USBSTS=0x");
+        print_hex(rd32(self.op + OP_USBSTS) as u64);
+        print(" CONFIG=0x");
+        print_hex(rd32(self.op + OP_CONFIG) as u64);
+        print(" CRCR=0x");
+        print_hex(rd64(self.op + OP_CRCR));
+        print(" DCBAAP=0x");
+        print_hex(rd64(self.op + OP_DCBAAP));
+        println("");
+        print("xhci: rings cmd(enq=");
+        print_u64(self.cmd.enq as u64);
+        print(",pcs=");
+        print_u64(u64::from(self.cmd.pcs));
+        print(") evt(deq=");
+        print_u64(self.evt.deq as u64);
+        print(",ccs=");
+        print_u64(u64::from(self.evt.ccs));
+        print(") ERSTSZ=0x");
+        print_hex(rd32(self.rt + RT_IR0 + IR_ERSTSZ) as u64);
+        print(" ERDP=0x");
+        print_hex(rd64(self.rt + RT_IR0 + IR_ERDP));
+        println("");
+    }
+
+    /// 命令环彻底无响应时的**硬恢复**：HCRST 清 HCE + 重新编程环与运行位。
+    ///
+    /// 真机 ctrl#1/2 现场是 `USBCMD=0x8 USBSTS=0x1011 CRCR=0`：HCE 已置位、RS 被
+    /// 控制器自动清 0，只拨 RS 永远回不来；必须走 HCRST。HCRST 不动我们自己 DMA
+    /// 页里的 scratchpad 数组，故不需要重新分配内存。
+    ///
+    /// 只用于**首次枚举**（此时还没有任何设备在用本控制器）；运行期热插拔若也
+    /// 贸然复位，会把正在工作的手机网络共享/键盘一起打断。
+    fn recover_after_cmd_timeout(&mut self) -> bool {
+        println("xhci: recover: full HCRST + re-init");
+        if !self.reset() {
+            println("xhci: recover FAILED (HCRST/CNR)");
+            return false;
+        }
+        // 丢弃恢复前暂存的传输事件（它们属于已经失效的旧传输）。
+        self.pending = [None; 4];
+        if !self.reinit_after_reset() {
+            println("xhci: recover FAILED (controller will not run)");
+            return false;
+        }
+        true
+    }
+
+    /// 读 Supported Protocol 扩展能力（xECP id = 2），填充 `proto[]`。
+    ///
+    /// 这是「连接器」在 xHCI 层的唯一权威描述：端口号区间 + USB2/USB3 协议。
+    /// 同一物理 Type-C 连接器通常对应一对 USB2/USB3 根端口；CC/PD 不在其中。
+    fn read_protocols(&mut self, idx: u32) {
+        let hcc1 = rd32(self.mmio + CAP_HCCPARAMS1);
+        let mut off = ((hcc1 >> 16) & 0xFFFF) as u64 * 4;
+        let mut guard = 0u32;
+        while off != 0 && guard < 64 {
+            let d0 = rd32(self.mmio + off);
+            let id = d0 & 0xFF;
+            let next = (d0 >> 8) & 0xFF;
+            if id == 2 {
+                let d2 = rd32(self.mmio + off + 8);
+                // Revision 在规范里是 d0 bits 23:16；QEMU 把它放在 bits 31:24（取大者兼容）。
+                let revision = (((d0 >> 16) & 0xFF) as u8).max(((d0 >> 24) & 0xFF) as u8);
+                let defined = ((d2 >> 16) & 0xFF) as u8;
+                // 规范（xHCI 7.2.1）：bits 15:8 = Port Offset，bits 7:0 = Port Count，
+                // bits 23:16 = Protocol Defined。QEMU 的 qemu-xhci 反过来编码
+                // （低字节 = offset，高字节 = count），且 Protocol Defined = 0、
+                // 用 Revision（2/3）区分 USB2/USB3 —— 两种都兼容。
+                let (start, count, protocol) = if defined != 0 {
+                    (((d2 >> 8) & 0xFF) as u32, (d2 & 0xFF) as u32, defined)
+                } else {
+                    (
+                        (d2 & 0xFF) as u32,
+                        ((d2 >> 8) & 0xFF) as u32,
+                        if revision >= 3 { 2 } else { 1 },
+                    )
+                };
+                let mut p = start;
+                while p < start + count && p < 256 {
+                    self.proto[p as usize] = protocol;
+                    p += 1;
+                }
+                if count > 0 {
+                    print("xhci: ctrl#");
+                    print_u64(idx as u64);
+                    print(if protocol == 2 {
+                        " usb3 ports="
+                    } else {
+                        " usb2 ports="
+                    });
+                    print_u64(start as u64);
+                    print("..");
+                    print_u64((start + count - 1) as u64);
+                    println("");
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            off += next as u64 * 4;
+            guard += 1;
+        }
+    }
+
+    /// 根端口的协议：0 = 未知，1 = USB2，2 = USB3。
+    fn port_proto(&self, p: u32) -> u8 {
+        if p < 256 {
+            self.proto[p as usize]
+        } else {
+            0
         }
     }
 
@@ -737,6 +963,8 @@ impl Xhci {
         print_u64(((sc >> 10) & 0xF) as u64);
         print(" oca=");
         print_u64(((sc >> 3) & 1) as u64);
+        print(" proto=");
+        print_u64(self.port_proto(p) as u64);
         println("");
     }
 
@@ -927,7 +1155,11 @@ impl Xhci {
 
     /// 读 Hub 描述符（type 0x29，9 字节）。
     fn hub_descriptor(&mut self, s: &mut Slot) -> Option<HubDesc> {
-        if !self.control(s, 0xA0, 6, (USB_DT_HUB as u16) << 8, 0, 9, true, s.data_pa) {
+        // USB 3.x 的 Hub 描述符是 **12 字节**（比 USB 2.0 多 bHubHdrDecLat /
+        // wHubDelay / DeviceRemovable）。真机实测：对 USB3 Hub 只请求 9 字节会被
+        // **STALL**（EP0 cc=6），于是下游 1TB 盘永远扫不到。按 12 字节请求，
+        // USB2 Hub 返回 9 字节短包也照常解析。
+        if !self.control(s, 0xA0, 6, (USB_DT_HUB as u16) << 8, 0, 12, true, s.data_pa) {
             return None;
         }
         Some(HubDesc {
@@ -1247,11 +1479,63 @@ fn parse_bulk_endpoints(buf_va: u64, total: u32) -> Option<(BulkEp, BulkEp)> {
 // 主入口（多控制器 + USB 存储 / USB HID 键盘）
 // ---------------------------------------------------------------------------
 
-/// 一台控制器的探测结果：可同时带回存储与键盘（顺序不限）。
-#[derive(Default)]
+/// 整机最多保留的 Hub 数（每个 Hub 占一组 slot 页，下游设备另占）。
+const HUB_SLOTS: usize = 8;
+/// 单台控制器启动普查时最多带回的 Hub 数。
+const HUB_PER_CTRL: usize = 2;
+
+/// slot 页组分配器（bit g = 第 g 组已被占用）。
+///
+/// 启动普查与运行期热插拔共用：运行期的组可能被拔出设备留下空洞，必须按位找空位，
+/// 不能再用「连续计数器」。
+#[derive(Clone, Copy, Default)]
+struct SlotAlloc {
+    used: u32,
+}
+
+impl SlotAlloc {
+    fn take(&mut self) -> Option<usize> {
+        let mut g = 0usize;
+        while g < SLOT_GROUPS {
+            if self.used & (1u32 << g) == 0 {
+                self.used |= 1u32 << g;
+                return Some(g);
+            }
+            g += 1;
+        }
+        None
+    }
+
+    fn release(&mut self, g: usize) {
+        self.used &= !(1u32 << g);
+    }
+}
+
+/// 一台控制器的探测结果：可同时带回存储、键盘与 Hub（顺序不限）。
 struct Probed {
     storage: Option<StorageDev>,
     keyboard: Option<KeyboardDev>,
+    net: Option<NetDev>,
+    hubs: [Option<HubDev>; HUB_PER_CTRL],
+}
+
+impl Default for Probed {
+    fn default() -> Self {
+        Self {
+            storage: None,
+            keyboard: None,
+            net: None,
+            hubs: core::array::from_fn(|_| None),
+        }
+    }
+}
+
+/// Hub 下游设备的稳定身份（不依赖整机 Hub 表下标，重插/重排后仍能匹配）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HubRef {
+    ctrl: usize,
+    root_port: u32,
+    port: u8,
 }
 
 /// 已挂进 block_srv 卷层的 USB 存储：只记控制器下标 + 自己的 slot。
@@ -1261,6 +1545,8 @@ struct StorageDev {
     group: usize,
     /// 挂接的根端口（拔出的判定依据；Hub 下游设备记它所属的根端口）。
     port: u32,
+    /// 经 Hub 接入时的稳定身份；根端口设备为 `None`。
+    hub: Option<HubRef>,
     slot: Slot,
     cap_sectors: u64,
     /// 端口已断开：保留 slot 状态，但不再向它发请求（不做复杂回收）。
@@ -1272,6 +1558,7 @@ struct KeyboardDev {
     ctrl: usize,
     group: usize,
     port: u32,
+    hub: Option<HubRef>,
     slot: Slot,
     dead: bool,
     dci: u32,
@@ -1279,6 +1566,66 @@ struct KeyboardDev {
     prev: [u8; 6],
     /// 是否已压入一笔等待数据的 Interrupt IN 传输。
     armed: bool,
+}
+
+/// 一个已配置的 USB2 Hub：slot 必须一直保留，下游端口的运行期变化靠轮询它。
+struct HubDev {
+    ctrl: usize,
+    group: usize,
+    /// Hub 挂接的根端口（根端口拔出 = 整个 Hub 子树消失）。
+    root_port: u32,
+    slot: Slot,
+    ports: u8,
+    /// `bDeviceProtocol`：0 = FS Hub，1 = HS Hub（单 TT），2 = HS Hub（多 TT）。
+    proto: u8,
+    think: u8,
+    dead: bool,
+    /// 下游端口上一次确认的 CCS（bit = 端口号 - 1）。
+    port_ccs: u32,
+    /// 等待第二次确认的端口（防抖：真机 Hub 端口会在接触抖动时反复报变化）。
+    port_pending: u32,
+    /// 连续变化次数与静默倒计时：抖到一定程度就先不管，避免把 xhci 拖进风暴。
+    churn: u8,
+    quiet: u16,
+}
+
+/// USB 网络共享的两种数据面。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetMode {
+    /// CDC-ECM：Bulk 端点上就是裸以太帧（QEMU `usb-net`、Linux/Android 的 ECM）。
+    Ecm,
+    /// RNDIS：每帧带 44 字节 REMOTE_NDIS_PACKET_MSG 头（多数 Android 的默认 tethering）。
+    Rndis,
+}
+
+/// 帧缓冲上限（与协议栈 `NET_FRAME_MAX` 一致）。
+const NET_MAX_FRAME: usize = 2048;
+/// 控制器级 DMA 页：slot 组之后的三页专门给 USB 网络共享。
+const NET_RX_PAGE: u64 = 42;
+const NET_TX_PAGE: u64 = 43;
+const NET_NOTIFY_PAGE: u64 = 44;
+
+/// 一台 USB 网络共享设备：slot + 模式 + MAC + RX/TX 缓冲。
+struct NetDev {
+    ctrl: usize,
+    group: usize,
+    port: u32,
+    hub: Option<HubRef>,
+    slot: Slot,
+    mode: NetMode,
+    mac: [u8; 6],
+    comm_iface: u8,
+    data_iface: u8,
+    rx_va: u64,
+    rx_pa: u64,
+    tx_va: u64,
+    tx_pa: u64,
+    notify_dci: u32,
+    rx_armed: bool,
+    rx_len: usize,
+    rx_buf: [u8; NET_MAX_FRAME],
+    dead: bool,
+    req_id: u32,
 }
 
 impl KeyboardDev {
@@ -1329,6 +1676,7 @@ impl KeyboardDev {
     /// boot report → 字符：只上报"这一帧新按下"的键（按住不放不会重复）。
     fn emit(&mut self, rep: &[u8; 8]) {
         let shift = rep[0] & 0x22 != 0; // bit1 左 shift / bit5 右 shift
+        let ctrl = rep[0] & 0x11 != 0; // bit0 左 ctrl / bit4 右 ctrl
         let mut i = 0usize;
         while i < 6 {
             let code = rep[2 + i];
@@ -1336,6 +1684,19 @@ impl KeyboardDev {
                 // 方向键 / 翻页键: 翻内核终端的日志 (真机 SAFE 变体没有串口;
                 // 屏幕由内核终端负责时这两组键不属于任何用户程序)。
                 match code {
+                    // Ctrl+A..F: 与 PS/2 路径保持同一套行编辑控制字节。
+                    // **Ctrl+C (0x03) 必须能到达 shell** —— 否则服务卡住时用户
+                    // 连"放弃等待"都做不到（USB 键盘此前只处理 shift，Ctrl 被丢弃）。
+                    0x04..=0x09 if ctrl => {
+                        sys_key_push(match code {
+                            0x04 => 0x01, // Ctrl+A / Home
+                            0x05 => 0x02, // Ctrl+B / ←
+                            0x06 => 0x03, // Ctrl+C / 取消
+                            0x07 => 0x04, // Ctrl+D / Delete
+                            0x08 => 0x05, // Ctrl+E / End
+                            _ => 0x06,    // Ctrl+F / →
+                        });
+                    }
                     0x4B => {
                         sys_console_scroll(20);
                     } // PageUp
@@ -1377,6 +1738,444 @@ impl KeyboardDev {
         }
         self.prev.copy_from_slice(&rep[2..8]);
     }
+}
+
+impl NetDev {
+    /// 压一笔 Bulk-IN（控制器在无帧时 NAK，不产生完成事件）。
+    fn arm_rx(&mut self, hc: &mut Xhci) {
+        if self.rx_armed || self.dead {
+            return;
+        }
+        self.slot.bulkin.push(Trb {
+            param: self.rx_pa,
+            status: NET_MAX_FRAME as u32,
+            control: (TRB_NORMAL << 10) | (1 << 5) | (1 << 16),
+        });
+        fence();
+        wr32(hc.db + (self.slot.slot as u64) * 4, self.slot.bulkin_dci);
+        self.rx_armed = true;
+    }
+
+    /// 非阻塞收一帧到 `rx_buf`（供协议栈 `NET_OP_RX` 取走）。
+    fn poll_fill(&mut self, hc: &mut Xhci) {
+        if self.dead || self.rx_len != 0 {
+            return;
+        }
+        let erdp = hc.rt + RT_IR0 + IR_ERDP;
+        let mut event = hc.take_pending(self.slot.slot, self.slot.bulkin_dci);
+        if event.is_none() {
+            while let Some(e) = hc.evt.poll(erdp) {
+                if trb_type(&e) != TRB_TRANSFER_EVENT {
+                    continue;
+                }
+                let slot = (e.control >> 24) & 0xFF;
+                let dci = (e.control >> 16) & 0x1F;
+                if slot == self.slot.slot && dci == self.slot.bulkin_dci {
+                    event = Some(e);
+                    break;
+                }
+                hc.stash(e);
+            }
+        }
+        let Some(e) = event else {
+            self.arm_rx(hc);
+            return;
+        };
+        self.rx_armed = false;
+        let cc = trb_cc(&e);
+        if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
+            self.arm_rx(hc);
+            return;
+        }
+        let residual = (e.status & 0x1FFFF) as usize;
+        let n = NET_MAX_FRAME.saturating_sub(residual);
+        let (off, flen) = match self.mode {
+            NetMode::Ecm => (0usize, n),
+            NetMode::Rndis => {
+                if n < 44 {
+                    (0, 0)
+                } else {
+                    let off = rd32(self.rx_va + 8) as usize + 8;
+                    let flen = rd32(self.rx_va + 12) as usize;
+                    (off, flen)
+                }
+            }
+        };
+        if flen > 0 && flen <= NET_MAX_FRAME && off + flen <= n {
+            let mut i = 0usize;
+            while i < flen {
+                self.rx_buf[i] = rd8(self.rx_va + (off + i) as u64);
+                i += 1;
+            }
+            self.rx_len = flen;
+        }
+        self.arm_rx(hc);
+    }
+
+    /// 取走已缓存的帧（没有则回 0）。
+    fn take_frame(&mut self, dst: &mut [u8]) -> usize {
+        let n = self.rx_len;
+        if n == 0 {
+            return 0;
+        }
+        let m = if n > dst.len() { dst.len() } else { n };
+        dst[..m].copy_from_slice(&self.rx_buf[..m]);
+        self.rx_len = 0;
+        m
+    }
+
+    /// 发一帧（ECM 裸帧 / RNDIS 加 44 字节头）。
+    fn send_frame(&mut self, hc: &mut Xhci, frame: &[u8]) -> bool {
+        if self.dead || frame.is_empty() || frame.len() > NET_MAX_FRAME {
+            return false;
+        }
+        let total = match self.mode {
+            NetMode::Ecm => {
+                let mut i = 0usize;
+                while i < frame.len() {
+                    wr8(self.tx_va + i as u64, frame[i]);
+                    i += 1;
+                }
+                frame.len()
+            }
+            NetMode::Rndis => {
+                wr32(self.tx_va, 1); // REMOTE_NDIS_PACKET_MSG
+                wr32(self.tx_va + 4, (44 + frame.len()) as u32);
+                wr32(self.tx_va + 8, 36); // DataOffset（Linux rndis_host 同值）
+                wr32(self.tx_va + 12, frame.len() as u32);
+                let mut o = 16u64;
+                while o < 44 {
+                    wr32(self.tx_va + o, 0);
+                    o += 4;
+                }
+                let mut i = 0usize;
+                while i < frame.len() {
+                    wr8(self.tx_va + (44 + i) as u64, frame[i]);
+                    i += 1;
+                }
+                44 + frame.len()
+            }
+        };
+        let ok = hc.bulk_xfer(&mut self.slot, EP_BULK_OUT, self.tx_pa, total as u32, false);
+        if !ok {
+            self.dead = true;
+        }
+        ok
+    }
+}
+
+/// 读 CDC Ethernet 功能描述符里的 iMACAddress（12 个十六进制字符）。
+fn read_cdc_mac(hc: &mut Xhci, s: &mut Slot, idx: u8) -> Option<[u8; 6]> {
+    if idx == 0 {
+        return None;
+    }
+    if !hc.control(
+        s,
+        0x80,
+        6,
+        (3u16 << 8) | idx as u16,
+        0x0409,
+        64,
+        true,
+        s.data_pa,
+    ) {
+        return None;
+    }
+    let len = rd8(s.data_va) as u64;
+    if len < 4 {
+        return None;
+    }
+    let mut hex = [0u8; 12];
+    let mut n = 0usize;
+    let mut i = 2u64;
+    while i + 1 < len && n < 12 {
+        let c = rd8(s.data_va + i);
+        if c.is_ascii_hexdigit() {
+            hex[n] = c;
+            n += 1;
+        }
+        i += 2;
+    }
+    if n < 12 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    let mut k = 0usize;
+    while k < 6 {
+        mac[k] = hex_val(hex[2 * k])? * 16 + hex_val(hex[2 * k + 1])?;
+        k += 1;
+    }
+    Some(mac)
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 配置 CDC 网络共享设备的 Bulk（+ RNDIS 的 notify）端点。
+fn configure_net_eps(hc: &mut Xhci, s: &mut Slot) -> bool {
+    let (_, ep_base) = clear_input(hc);
+    let mut highest = if s.bulkin_dci > s.bulkout_dci {
+        s.bulkin_dci
+    } else {
+        s.bulkout_dci
+    };
+    let mut add = (1u32 << 0) | (1u32 << s.bulkin_dci) | (1u32 << s.bulkout_dci);
+    if s.notify.is_some() {
+        if s.notify_dci > highest {
+            highest = s.notify_dci;
+        }
+        add |= 1u32 << s.notify_dci;
+    }
+    wr32(hc.input_va + 4, add);
+    restore_slot_ctx(hc, &s.slot_ctx, highest);
+
+    let epin = input_ep_ctx(hc, ep_base, s.bulkin_dci);
+    wr32(
+        epin + 4,
+        ((s.bulkin_mps as u32) << 16) | (6 << 3) | (3 << 1),
+    );
+    wr64(epin + 8, s.bulkin.pa | 1);
+
+    let epout = input_ep_ctx(hc, ep_base, s.bulkout_dci);
+    wr32(
+        epout + 4,
+        ((s.bulkout_mps as u32) << 16) | (2 << 3) | (3 << 1),
+    );
+    wr64(epout + 8, s.bulkout.pa | 1);
+
+    if let Some(ring) = s.notify.as_ref() {
+        let epn = input_ep_ctx(hc, ep_base, s.notify_dci);
+        wr32(epn, 8 << 16); // Interval = 8（RNDIS 控制响应容忍延迟）
+        wr32(epn + 4, ((s.notify_mps as u32) << 16) | (7 << 3) | (3 << 1));
+        wr64(epn + 8, ring.pa | 1);
+    }
+
+    match hc.context_cmd(TRB_CONFIGURE_ENDPOINT, s.slot) {
+        Some(e) => trb_cc(&e) == CC_SUCCESS,
+        None => false,
+    }
+}
+
+/// 发一条 RNDIS 控制消息（封装在 class OUT 请求里）。
+fn rndis_send(hc: &mut Xhci, s: &mut Slot, comm: u8, len: u16) -> bool {
+    hc.control(s, 0x21, 0x00, 0, comm as u16, len, false, s.data_pa)
+}
+
+/// 等一条 RNDIS 控制响应：先试 GET_ENCAPSULATED_RESPONSE（控制 IN，QEMU 走这条），
+/// 再退到 notify 中断 IN（多数真机走这条）。
+fn rndis_wait(hc: &mut Xhci, s: &mut Slot, comm: u8, want: u32) -> bool {
+    if hc.control(s, 0xA1, 0x01, 0, comm as u16, 256, true, s.data_pa) && rd32(s.data_va) == want {
+        return true;
+    }
+    let mut attempt = 0u32;
+    while attempt < 4 {
+        attempt += 1;
+        let Some(ring) = s.notify.as_mut() else {
+            return false;
+        };
+        ring.push(Trb {
+            param: s.data_pa,
+            status: 256,
+            control: (TRB_NORMAL << 10) | (1 << 5) | (1 << 16),
+        });
+        fence();
+        wr32(hc.db + (s.slot as u64) * 4, s.notify_dci);
+        match hc.wait_event(TRB_TRANSFER_EVENT, s.slot, s.notify_dci) {
+            Some(e) => {
+                let cc = trb_cc(&e);
+                if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
+                    return false;
+                }
+                if rd32(s.data_va) == want {
+                    return true;
+                }
+                // 跳过非目标通知（如 media connect / 空包），继续等真正的控制响应。
+            }
+            None => {
+                println("xhci: rndis notify timeout");
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// RNDIS INITIALIZE + QUERY(MAC) + SET_PACKET_FILTER；成功返回 MAC。
+fn rndis_start(hc: &mut Xhci, s: &mut Slot, comm: u8) -> Option<[u8; 6]> {
+    let va = s.data_va;
+    // INITIALIZE_MSG
+    wr32(va, 2);
+    wr32(va + 4, 24);
+    wr32(va + 8, 1); // request id
+    wr32(va + 12, 1); // major
+    wr32(va + 16, 0); // minor
+    wr32(va + 20, 0x4000); // max transfer
+    if !rndis_send(hc, s, comm, 24) || !rndis_wait(hc, s, comm, 0x8000_0002) {
+        println("xhci: rndis init no response");
+        return None;
+    }
+    // INITIALIZE_CMPLT：Status 在 +12（+8 是 RequestID）。
+    if rd32(va) != 0x8000_0002 || rd32(va + 12) != 0 {
+        return None;
+    }
+
+    // QUERY_MSG: OID_802_3_PERMANENT_ADDRESS（7 个 u32 = 28 字节）
+    wr32(va, 4);
+    wr32(va + 4, 28);
+    wr32(va + 8, 2);
+    wr32(va + 12, 0x0101_0102);
+    wr32(va + 16, 0);
+    wr32(va + 20, 0);
+    wr32(va + 24, 0); // DeviceVcHandle
+    if !rndis_send(hc, s, comm, 28) || !rndis_wait(hc, s, comm, 0x8000_0004) {
+        println("xhci: rndis query no response");
+        return None;
+    }
+    if rd32(va) != 0x8000_0004 {
+        return None;
+    }
+    let info_len = rd32(va + 16) as usize;
+    let info_off = rd32(va + 20) as usize;
+    // InformationBufferOffset 相对 8 字节通用头之后（QEMU/Linux 同口径）。
+    let data_off = 8 + info_off;
+    if info_len < 6 || data_off + 6 > 256 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    let mut i = 0usize;
+    while i < 6 {
+        mac[i] = rd8(va + (data_off + i) as u64);
+        i += 1;
+    }
+
+    // SET_MSG: OID_GEN_CURRENT_PACKET_FILTER = directed | broadcast | all-multicast
+    // 7 个 u32（28 字节）+ 4 字节取值 = 32 字节。
+    wr32(va, 5);
+    wr32(va + 4, 32);
+    wr32(va + 8, 3);
+    wr32(va + 12, 0x0001_010E);
+    wr32(va + 16, 4);
+    wr32(va + 20, 20); // 相对 8 字节通用头之后：8 + 20 = 28
+    wr32(va + 24, 0); // DeviceVcHandle
+    wr32(va + 28, 0x0000_000E);
+    let _ = rndis_send(hc, s, comm, 32);
+    let _ = rndis_wait(hc, s, comm, 0x8000_0005);
+    Some(mac)
+}
+
+/// 配置一台 USB 网络共享设备（CDC-ECM 或 RNDIS）。
+fn config_net(
+    hc: &mut Xhci,
+    s: &mut Slot,
+    idx: u32,
+    d: &Enumerated,
+) -> Option<([u8; 6], NetMode, u32)> {
+    let (bin, bout) = match (d.iface.cdc_bulk_in, d.iface.cdc_bulk_out) {
+        (Some(a), Some(b)) => (a, b),
+        _ => {
+            probe_line(idx, d.vid, d.pid, "net-no-bulk");
+            return None;
+        }
+    };
+    s.bulkin_dci = bin.dci;
+    s.bulkout_dci = bout.dci;
+    s.bulkin_mps = bin.mps;
+    s.bulkout_mps = bout.mps;
+
+    if !hc.control(s, 0x00, 9, d.iface.config_value as u16, 0, 0, false, 0) {
+        probe_line(idx, d.vid, d.pid, "net-setcfg-fail");
+        return None;
+    }
+    // 控制接口与数据接口都显式选 alt：有的设备（含 QEMU RNDIS）要求 SET_INTERFACE
+    // 之后 notify 端点才开始投递。
+    let _ = hc.control(s, 0x01, 11, 0, d.iface.comm_iface as u16, 0, false, 0);
+    if !hc.control(
+        s,
+        0x01,
+        11,
+        d.iface.data_alt as u16,
+        d.iface.data_iface as u16,
+        0,
+        false,
+        0,
+    ) {
+        probe_line(idx, d.vid, d.pid, "net-setiface-fail");
+        return None;
+    }
+
+    let mode = if d.iface.cdc_rndis {
+        NetMode::Rndis
+    } else {
+        NetMode::Ecm
+    };
+    let mut notify_dci = 0u32;
+    if mode == NetMode::Rndis {
+        let (dci, mps, _) = d.iface.notify?;
+        notify_dci = dci;
+        s.notify_dci = dci;
+        s.notify_mps = mps;
+        s.notify = Some(Ring::new(
+            hc.dma_va + NET_NOTIFY_PAGE * PAGE,
+            hc.dma_pa + NET_NOTIFY_PAGE * PAGE,
+        ));
+    }
+    if !configure_net_eps(hc, s) {
+        probe_line(idx, d.vid, d.pid, "net-cfgep-fail");
+        return None;
+    }
+
+    let mac = if mode == NetMode::Ecm {
+        // CDC SET_ETHERNET_PACKET_FILTER：directed | broadcast | multicast。
+        if !hc.control(
+            s,
+            0x21,
+            0x43,
+            0x000C,
+            d.iface.comm_iface as u16,
+            0,
+            false,
+            0,
+        ) {
+            println("xhci: net SET_PACKET_FILTER failed (continuing)");
+        }
+        read_cdc_mac(hc, s, d.iface.mac_idx)
+    } else {
+        rndis_start(hc, s, d.iface.comm_iface)
+    };
+    let mac = mac.unwrap_or([
+        0x02,
+        (d.vid >> 8) as u8,
+        d.vid as u8,
+        (d.pid >> 8) as u8,
+        d.pid as u8,
+        0x01,
+    ]);
+    print("xhci: net ");
+    print(if mode == NetMode::Ecm { "ecm" } else { "rndis" });
+    print(" mac=");
+    let mut i = 0usize;
+    while i < 6 {
+        if i != 0 {
+            print(":");
+        }
+        print_hex(mac[i] as u64);
+        i += 1;
+    }
+    print(" iface=");
+    print_u64(d.iface.comm_iface as u64);
+    print("/");
+    print_u64(d.iface.data_iface as u64);
+    print(" alt=");
+    print_u64(d.iface.data_alt as u64);
+    println("");
+    probe_line(idx, d.vid, d.pid, "net");
+    Some((mac, mode, notify_dci))
 }
 
 /// HID usage ID（boot keyboard）→ ASCII；不可打印键返回 `None`。
@@ -1425,6 +2224,8 @@ fn hid_char(code: u8, shift: bool) -> Option<u8> {
 /// 配置描述符里与本驱动有关的接口信息。
 #[derive(Clone, Copy, Default)]
 struct IfaceInfo {
+    /// 配置描述符的 bConfigurationValue（RNDIS 复合设备可能是 2 而不是 1）。
+    config_value: u8,
     /// 第一个接口的类别三元组（只用于诊断打印）。
     class: u8,
     subclass: u8,
@@ -1437,6 +2238,39 @@ struct IfaceInfo {
     hid: Option<(u32, u16, u8)>,
     /// 这个 HID 是否声称 boot 子类/协议（1/1）。
     hid_boot: bool,
+    /// HID 接口号（`SET_PROTOCOL` 的 wIndex 必须是它，不能恒为 0）。
+    ///
+    /// 复合设备（键盘 + 鼠标 + 多媒体键共用一个接收器）里接口 0 常常不是键盘；
+    /// 以前把 wIndex 写死 0，SET_PROTOCOL 发给了错误的接口，键盘仍停在 report 协议，
+    /// boot report 解析自然一个键都读不出来。
+    hid_iface: u8,
+    /// CDC 通信接口：ECM 子类 06 / RNDIS 0xE0/01/03。
+    cdc_ecm: bool,
+    cdc_rndis: bool,
+    /// 任意接口是 **Mass Storage (class 08)** —— 只有它才配得上"存储"这个结论。
+    ///
+    /// 之前用"有 Bulk 对"当存储判据：手机的 USB 网络共享（RNDIS 走厂商自定义类，
+    /// 或数据接口）也有 Bulk 对，于是被误判成 U 盘，去跑 SCSI INQUIRY 必然失败，
+    /// 再触发一轮重枚举 —— 就是真机上"手机网络被识别成存储"的来源。
+    mass_storage: bool,
+    /// Mass Storage 接口的子类 / 协议（仅 class=08 时记录）。
+    ///
+    /// 与 Linux `usb-storage` 的匹配规则对齐：必须是 **08/06/50**（SCSI transparent +
+    /// Bulk-Only）或 **08/06/62**（UAS）。手机的"U 盘模式"/厂商自定义类常常只是
+    /// class=08 而子类协议不符，按这条规则直接排除，不会去跑 SCSI 探测。
+    ms_subclass: u8,
+    ms_proto: u8,
+    /// 通信接口号（类请求 wIndex）与数据接口号/alt。
+    comm_iface: u8,
+    data_iface: u8,
+    data_alt: u8,
+    /// CDC 数据接口的 Bulk 对（注意：ECM 常把它们放在 alt 1）。
+    cdc_bulk_in: Option<BulkEp>,
+    cdc_bulk_out: Option<BulkEp>,
+    /// RNDIS 控制响应中断 IN：(DCI, MPS, Interval)。
+    notify: Option<(u32, u16, u8)>,
+    /// CDC Ethernet 功能描述符里的 iMACAddress 字符串索引。
+    mac_idx: u8,
 }
 
 /// 遍历配置描述符，收集接口类别与端点。
@@ -1448,9 +2282,15 @@ struct IfaceInfo {
 /// alt 0，别的 alt 必须显式 `SET_INTERFACE` 才生效。UAS 盘（如 thinkplus 256GB）就是
 /// alt0 = BOT(0x50) / alt1 = UAS(0x62)；把 alt1 的 EP3/EP4 当成 Bulk 对，设备根本不在
 /// 那两条管子上收包，BOT 的第一条 CBW 就会超时（真机表现 `storage-inquiry-fail`）。
+#[allow(unused_assignments)]
 fn parse_config(buf_va: u64, total: u32) -> IfaceInfo {
-    let mut info = IfaceInfo::default();
+    let mut info = IfaceInfo {
+        config_value: 1,
+        ..Default::default()
+    };
     let mut cur = (0u8, 0u8, 0u8); // 当前接口的 (class, subclass, proto)
+    let mut cur_num = 0u8;
+    let mut cur_alt = 0u8;
     let mut alt0 = true; // 当前接口是否 alt 0（描述符顺序：接口后紧跟它的端点）
     let mut off = 0u32;
     while off + 2 <= total {
@@ -1460,10 +2300,39 @@ fn parse_config(buf_va: u64, total: u32) -> IfaceInfo {
             break;
         }
         let base = buf_va + off as u64;
-        if dtype == 4 && len >= 9 {
+        if off == 0 && dtype == 2 && len >= 9 {
+            // Configuration descriptor：bConfigurationValue。
+            info.config_value = rd8(base + 5);
+        } else if dtype == 4 && len >= 9 {
             // Interface descriptor
+            cur_num = rd8(base + 2);
+            cur_alt = rd8(base + 3);
             cur = (rd8(base + 5), rd8(base + 6), rd8(base + 7));
-            alt0 = rd8(base + 3) == 0;
+            alt0 = cur_alt == 0;
+            if cur.0 == 0x02 && cur.1 == 0x06 {
+                info.cdc_ecm = true;
+                info.comm_iface = cur_num;
+            }
+            // RNDIS 有两种常见封装：E0/01/03（Windows 风格）与 02/02/ff（QEMU /
+            // 多数 Android 的 rndis_host 绑定项）；华为等手机还会用微软 RNDIS 的
+            // 厂商自定义类 **FF/42/01** —— 不认它就会被下面的 Bulk 对判成"存储"。
+            if (cur.0 == 0xE0 && cur.1 == 0x01 && cur.2 == 0x03)
+                || (cur.0 == 0x02 && cur.1 == 0x02)
+                || (cur.0 == 0xFF && cur.1 == 0x42 && cur.2 == 0x01)
+            {
+                info.cdc_rndis = true;
+                info.comm_iface = cur_num;
+            }
+            if cur.0 == 0x08 {
+                info.mass_storage = true;
+                if alt0 {
+                    info.ms_subclass = cur.1;
+                    info.ms_proto = cur.2;
+                }
+            }
+            if cur.0 == 0x0A {
+                info.data_iface = cur_num;
+            }
             if alt0 && info.n_ifaces == 0 {
                 info.class = cur.0;
                 info.subclass = cur.1;
@@ -1472,35 +2341,66 @@ fn parse_config(buf_va: u64, total: u32) -> IfaceInfo {
             if alt0 {
                 info.n_ifaces += 1;
             }
-        } else if dtype == 5 && len >= 7 && alt0 {
-            // Endpoint descriptor（只认当前接口的 alt 0）
+        } else if dtype == 0x0F && len >= 4 {
+            // CDC Ethernet Networking Functional Descriptor：iMACAddress。
+            info.mac_idx = rd8(base + 3);
+        } else if dtype == 5 && len >= 7 {
+            // Endpoint descriptor
             let addr = rd8(base + 2);
             let attr = rd8(base + 3);
             let mps = (rd8(base + 4) as u16) | ((rd8(base + 5) as u16) << 8);
             let interval = rd8(base + 6);
             let num = (addr & 0x0F) as u32;
-            match attr & 0x3 {
-                2 if addr & 0x80 != 0 => {
-                    info.bulk_in = Some(BulkEp {
+            let ep_type = attr & 0x3;
+            if ep_type == 2 && cur.0 == 0x0A {
+                // CDC 数据接口：ECM 的 Bulk 对经常只出现在 alt 1。
+                if addr & 0x80 != 0 {
+                    info.cdc_bulk_in = Some(BulkEp {
                         dci: 2 * num + 1,
                         mps: mps & 0x7FF,
-                    })
-                }
-                2 => {
-                    info.bulk_out = Some(BulkEp {
+                    });
+                } else {
+                    info.cdc_bulk_out = Some(BulkEp {
                         dci: 2 * num,
                         mps: mps & 0x7FF,
-                    })
+                    });
                 }
-                3 if addr & 0x80 != 0 && cur.0 == 0x03 => {
-                    // HID 中断 IN：优先挑 boot 子类/协议的那一个接口。
-                    let boot = cur.1 == 0x01 && cur.2 == 0x01;
-                    if info.hid.is_none() || (boot && !info.hid_boot) {
-                        info.hid = Some((2 * num + 1, mps & 0x7FF, interval));
-                        info.hid_boot = boot;
+                info.data_alt = cur_alt;
+            } else if alt0 {
+                match ep_type {
+                    // 只有 Mass Storage (class 08) 的 Bulk 对才算 SCSI 通道 —— 网络类
+                    // 设备的 Bulk 对绝不能拿来跑 INQUIRY。
+                    2 if cur.0 == 0x08 && addr & 0x80 != 0 => {
+                        info.bulk_in = Some(BulkEp {
+                            dci: 2 * num + 1,
+                            mps: mps & 0x7FF,
+                        })
                     }
+                    2 if cur.0 == 0x08 => {
+                        info.bulk_out = Some(BulkEp {
+                            dci: 2 * num,
+                            mps: mps & 0x7FF,
+                        })
+                    }
+                    3 if addr & 0x80 != 0 && cur.0 == 0x03 => {
+                        // HID 中断 IN：优先挑 boot 子类/协议的那一个接口。
+                        let boot = cur.1 == 0x01 && cur.2 == 0x01;
+                        if info.hid.is_none() || (boot && !info.hid_boot) {
+                            info.hid = Some((2 * num + 1, mps & 0x7FF, interval));
+                            info.hid_boot = boot;
+                            info.hid_iface = cur_num;
+                        }
+                    }
+                    3 if addr & 0x80 != 0
+                        && (cur.0 == 0xE0
+                            || (cur.0 == 0x02 && cur.1 == 0x02)
+                            || (cur.0 == 0xFF && cur.1 == 0x42)) =>
+                    {
+                        // RNDIS 控制响应走中断 IN。
+                        info.notify = Some((2 * num + 1, mps & 0x7FF, interval));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         off += len;
@@ -1557,10 +2457,47 @@ fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8) 
     // DWORD1：MPS | EP Type=7(Interrupt IN) | CErr=3。
     wr32(ep + 4, ((mps as u32) << 16) | (7 << 3) | (3 << 1));
     wr64(ep + 8, s.bulkin.pa | 1);
-    match hc.context_cmd(TRB_CONFIGURE_ENDPOINT, s.slot) {
-        Some(e) => trb_cc(&e) == CC_SUCCESS,
-        None => false,
+    // 传输入口用 `s.bulkin_dci` 敲门铃/匹配事件；不记下来就会敲到 DCI 0。
+    s.bulkin_dci = dci;
+    s.bulkin_mps = mps;
+    let rings = [s.bulkin.pa, s.bulkout.pa];
+    for (i, ring) in rings.iter().enumerate() {
+        wr64(ep + 8, ring | 1);
+        match hc.context_cmd(TRB_CONFIGURE_ENDPOINT, s.slot) {
+            Some(e) => {
+                let cc = trb_cc(&e);
+                if cc == CC_SUCCESS {
+                    if i == 1 {
+                        println("xhci: kbd endpoint ring retried with bulkout ring - OK");
+                    }
+                    return true;
+                }
+                print("xhci: kbd Configure Endpoint cc=");
+                print_u64(cc as u64);
+                print(" dci=");
+                print_u64(dci as u64);
+                print(" mps=");
+                print_u64(mps as u64);
+                print(" interval=");
+                print_u64(interval as u64);
+                print(" slot=");
+                print_u64(s.slot as u64);
+                print(" ring=0x");
+                print_hex(*ring);
+                println("");
+                // cc=17 = Invalid TR Dequeue Pointer：换一条环再试一次（HID 用不到
+                // Bulk OUT 环，正好可以当备用环）。
+                if cc != 17 || i == 1 {
+                    return false;
+                }
+            }
+            None => {
+                println("xhci: kbd Configure Endpoint no completion event");
+                return false;
+            }
+        }
     }
+    false
 }
 
 /// 每个控制器打印一行**探测结论**（真机跑一次 `dmesg -g probe` 就能看全整机 USB 拓扑）。
@@ -1594,9 +2531,13 @@ fn probe_line_port(idx: u32, port: u32, speed: u32, result: &str) {
 struct Census {
     ctrls: u32,
     ports: u32,
+    /// 按 xHCI Supported Protocol 标注的连接器数量（USB2 / USB3）。
+    usb2_ports: u32,
+    usb3_ports: u32,
     connected: u32,
     storage: u32,
     hid: u32,
+    net: u32,
     hub: u32,
     other: u32,
     errors: u32,
@@ -1662,8 +2603,20 @@ fn enumerate_port(
     speed: u32,
     topo: Topo,
     mut hub_reset: Option<(&mut Slot, u8)>,
+    allow_recover: bool,
 ) -> Option<Enumerated> {
-    let ev = match hc.simple_cmd(TRB_ENABLE_SLOT, 0, 0) {
+    let mut ev = hc.simple_cmd(TRB_ENABLE_SLOT, 0, 0);
+    if ev.is_none() {
+        // 真机 ctrl#1/ctrl#3 上出现过：端口有设备、控制器看似正常，但命令完成事件
+        // 永远不来。先把现场打全（USBCMD/USBSTS/CRCR/ERDP/两条环游标），再尝试
+        // 一次软恢复；恢复成功则重发 Enable Slot，而不是放弃整台控制器。
+        hc.dump_state("Enable Slot");
+        if allow_recover && hc.recover_after_cmd_timeout() {
+            println("xhci: controller recovered, retrying Enable Slot");
+            ev = hc.simple_cmd(TRB_ENABLE_SLOT, 0, 0);
+        }
+    }
+    let ev = match ev {
         Some(e) => e,
         None => {
             println("xhci: Enable Slot: no command completion event");
@@ -1820,17 +2773,51 @@ fn census_line(idx: u32, d: &Enumerated, kind: &str) {
     print_u64((d.iface.bulk_in.is_some() && d.iface.bulk_out.is_some()) as u64);
     print(" hid=");
     print_u64(d.iface.hid.is_some() as u64);
+    print(" cdc=");
+    print(if d.iface.cdc_rndis {
+        "rndis"
+    } else if d.iface.cdc_ecm {
+        "ecm"
+    } else {
+        "-"
+    });
     print(" result=");
     println(kind);
+}
+
+/// 手机厂商 VID：这类设备常常同时暴露一个 Mass Storage 接口（老式"U 盘模式"、
+/// 手机助手/驱动盘），但它**不是**可用的 U 盘 —— 对它跑 SCSI INQUIRY 只会失败，
+/// 还会引起设备重枚举。归到 "other" 只保留地址、不再探存储。
+fn is_phone_vendor(vid: u16) -> bool {
+    matches!(
+        vid,
+        0x12d1 // Huawei
+        | 0x18d1 // Google / Android
+        | 0x2717 // Xiaomi
+        | 0x22d9 // OPPO
+        | 0x2d95 // vivo
+        | 0x0fce // Sony
+        | 0x04e8 // Samsung
+        | 0x05ac // Apple
+        | 0x2a70 // OnePlus
+    )
 }
 
 /// 把一个设备归到 census 的类别里。
 fn census_kind(d: &Enumerated) -> &'static str {
     if d.dev_class == 0x09 || d.iface.class == 0x09 {
         "hub"
+    } else if d.iface.cdc_ecm || d.iface.cdc_rndis {
+        "net"
     } else if d.iface.hid.is_some() {
         "hid"
-    } else if d.iface.bulk_in.is_some() && d.iface.bulk_out.is_some() {
+    } else if d.iface.mass_storage
+        && d.iface.ms_subclass == 6
+        && (d.iface.ms_proto == 0x50 || d.iface.ms_proto == 0x62)
+        && d.iface.bulk_in.is_some()
+        && d.iface.bulk_out.is_some()
+        && !is_phone_vendor(d.vid)
+    {
         "storage"
     } else {
         "other"
@@ -1864,8 +2851,16 @@ fn init_controller(g: &DeviceGrant, idx: u32) -> Option<Xhci> {
 
     print("xhci: ctrl#");
     print_u64(idx as u64);
+    print(" at ");
+    print_u64(g.bus as u64);
+    print(":");
+    print_u64(g.dev as u64);
+    print(".");
+    print_u64(g.func as u64);
     print(" bar=0x");
     print_hex(mmio);
+    print(" hciver=0x");
+    print_hex((rd32(mmio) & 0xFFFF) as u64);
     print(" caplen=");
     print_u64(caplength);
     print(" max_slots=");
@@ -1876,6 +2871,10 @@ fn init_controller(g: &DeviceGrant, idx: u32) -> Option<Xhci> {
     print_u64(ctx_size);
     print(" scratchpad=");
     print_u64(scratchpad as u64);
+    print(" rt=+0x");
+    print_hex(rt - mmio);
+    print(" db=+0x");
+    print_hex(db - mmio);
     println("");
 
     let base = |page: u64| dma_va + page * PAGE;
@@ -1888,6 +2887,9 @@ fn init_controller(g: &DeviceGrant, idx: u32) -> Option<Xhci> {
         db,
         dma_va,
         dma_pa,
+        bus: g.bus,
+        dev: g.dev,
+        func: g.func,
         cmd: Ring::new(base(CMD_PAGE), pbase(CMD_PAGE)),
         evt: EventRing::new(base(EVT_PAGE), pbase(EVT_PAGE)),
         dcbaa_va: base(DCBAA_PAGE),
@@ -1904,9 +2906,20 @@ fn init_controller(g: &DeviceGrant, idx: u32) -> Option<Xhci> {
         hotplug_used: 0,
         port_ccs: [0; 8],
         hotplug_synced: false,
+        hotplug_churn: 0,
+        hotplug_quiet: 0,
+        hotplug_tick: 0,
+        port_cooldown: [0; 32],
+        port_fail: [0; 32],
+        port_held: 0,
+        port_held_slot: [0; 32],
+        port_held_group: [0; 32],
+        io_timeout_ms: POLL_MAX,
+        proto: [0; 256],
     };
 
     zero_bytes(dma_va as *mut u8, (DMA_PAGES * PAGE) as usize);
+    hc.read_protocols(idx);
 
     // 先夺回 "USB Legacy Support" 所有权, 再复位控制器 —— 顺序不能反。
     hc.take_legacy();
@@ -1915,17 +2928,6 @@ fn init_controller(g: &DeviceGrant, idx: u32) -> Option<Xhci> {
         println("xhci: controller reset FAILED (CNR still set)");
         return None;
     }
-
-    hc.cmd.write_link();
-
-    wr32(op + OP_USBSTS, 0x105C);
-
-    // ERST：1 段，段表项 = {环基址, 环 TRB 数}。
-    wr32(rt + RT_IR0 + IR_ERSTSZ, 1);
-    wr64(base(ERST_PAGE), pbase(EVT_PAGE));
-    wr64(base(ERST_PAGE) + 8, RING_TRBS as u64 & 0xFFFF);
-    wr64(rt + RT_IR0 + IR_ERSTBA, pbase(ERST_PAGE));
-    wr64(rt + RT_IR0 + IR_ERDP, pbase(EVT_PAGE));
 
     if scratchpad > 0 {
         if scratchpad > 5 {
@@ -1937,6 +2939,7 @@ fn init_controller(g: &DeviceGrant, idx: u32) -> Option<Xhci> {
         // DCBAA[0] 是「scratchpad 数组的**物理**地址」(xHCI 规范 6.1) —— 控制器自己会
         // 按物理地址去读这张表。写虚拟地址时 QEMU (scratchpad=0) 永远走不到这里, 而真机
         // (scratchpad=2) 会拿到一个非法指针: Enable Slot 能成功, Address Device 直接失败。
+        // 这里只写内存内容；DCBAAP 寄存器在第二阶段统一编程。
         wr64(hc.dcbaa_va, pbase(SCRATCH_ARR_PAGE));
         let mut i = 0u64;
         while i < scratchpad as u64 {
@@ -1944,22 +2947,70 @@ fn init_controller(g: &DeviceGrant, idx: u32) -> Option<Xhci> {
             i += 1;
         }
     }
-    wr64(op + OP_DCBAAP, hc.dcbaa_pa);
 
+    Some(hc)
+}
+
+/// 第二阶段：所有控制器的 HCRST 都完成后再统一编程环、写寄存器并启动。
+///
+/// ⚠️ 同一 PCI 设备的多个 xHCI 功能（真机 USB4 路由器上是 `08:00.1` 与 `08:00.4`）
+/// 共享路由器状态：对其中一个做 HCRST 会把另一个也打回 `CRCR=0 / RS=0`。
+/// 以前逐台「复位 → 编程 → 启动」，后一台的 HCRST 会把前一台刚启动的控制器复位，
+/// 真机表现就是 ctrl#1 启动日志正常、census 时却已停机并在 IOVA 0 报 IOMMU 故障。
+fn start_controller(hc: &mut Xhci, idx: u32) {
+    let op = hc.op;
+    let rt = hc.rt;
+    hc.cmd.write_link();
+
+    wr32(op + OP_USBSTS, 0x105C);
+
+    // ERST：1 段，段表项 = {环基址, 环 TRB 数}。
+    let erst_va = hc.dma_va + ERST_PAGE * PAGE;
+    let erst_pa = hc.dma_pa + ERST_PAGE * PAGE;
+    wr32(rt + RT_IR0 + IR_ERSTSZ, 1);
+    wr64(erst_va, hc.evt.pa);
+    wr64(erst_va + 8, RING_TRBS as u64 & 0xFFFF);
+    wr64(rt + RT_IR0 + IR_ERSTBA, erst_pa);
+    wr64(rt + RT_IR0 + IR_ERDP, hc.evt.pa);
+
+    wr64(op + OP_DCBAAP, hc.dcbaa_pa);
     let cfg = rd32(op + OP_CONFIG);
-    wr32(op + OP_CONFIG, (cfg & !0xFF) | max_slots);
-    wr64(op + OP_CRCR, hc.cmd.pa | 1);
+    wr32(op + OP_CONFIG, (cfg & !0xFF) | hc.max_slots);
+    let crcr_want = hc.cmd.pa | 1;
+    wr64(op + OP_CRCR, crcr_want);
+    let crcr_got = rd64(op + OP_CRCR);
+    if crcr_got != crcr_want {
+        print("xhci: ctrl#");
+        print_u64(idx as u64);
+        print(" CRCR write lost: want=0x");
+        print_hex(crcr_want);
+        print(" read=0x");
+        print_hex(crcr_got);
+        println("");
+    }
 
     hc.start();
+    // RS 写入后必须真的进入运行；以前这里无论 HCH 是否清零都打 "running"，
+    // 于是命令环超时时日志还在说控制器正常，缺少最关键的判据。
+    let cmd_now = rd32(op + OP_USBCMD);
+    let sts_now = rd32(op + OP_USBSTS);
     print("xhci: ctrl#");
     print_u64(idx as u64);
-    println(" started (controller running)");
+    print(" started USBCMD=0x");
+    print_hex(cmd_now as u64);
+    print(" USBSTS=0x");
+    print_hex(sts_now as u64);
+    println(if sts_now & STS_HCH != 0 || cmd_now & CMD_RS == 0 {
+        " (NOT RUNNING: RS/HCH check failed)"
+    } else {
+        " (controller running)"
+    });
 
     // 端口上电。**必须在 RS=1 之后**：控制器停机时端口状态机不跑，SS 口会一直停在
     // RxDetect(CCS=0)，之前的 10 ms 上电等待等于没等。链路训练的等待不在这里做 ——
     // 所有控制器由 [`wait_connect_all`] 共享一轮轮询，避免空控制器逐台串行空等。
     let mut p = 1u32;
-    while p <= num_ports {
+    while p <= hc.num_ports {
         let reg = op + OP_PORT_BASE + ((p as u64 - 1) * OP_PORT_STRIDE);
         let sc = rd32(reg);
         if sc & PORT_PP == 0 {
@@ -1967,26 +3018,43 @@ fn init_controller(g: &DeviceGrant, idx: u32) -> Option<Xhci> {
         }
         p += 1;
     }
-
-    Some(hc)
 }
 
 /// 扫描一层 USB2 Hub 的下游端口：上电 → 等连接 → 复位 → 枚举下游设备。
 ///
-/// Hub 自己占 `hs` 这个 slot；下游设备用 `group` 这组页。只支持一层（下游再遇到 Hub 只
-/// 记 census 不继续扫），Hub 中断端点也不启用 —— 端口变化全靠这里的有界轮询。
+/// Hub 自己占 `hub_group` 这组 slot 页；下游每台设备再从 `alloc` 领一组。只支持
+/// 一层（下游再遇到 Hub 只记 census 不继续扫），Hub 中断端点也不启用 —— 端口变化靠
+/// 运行期 [`Xhci::hub_poll`] 的有界轮询。
+#[allow(clippy::too_many_arguments)]
 fn scan_hub(
     hc: &mut Xhci,
     idx: u32,
-    hs: &mut Slot,
+    mut hs: Slot,
+    hub_group: usize,
     d: &Enumerated,
-    group: usize,
+    root_port: u32,
+    alloc: &mut SlotAlloc,
     census: &mut Census,
     out: &mut Probed,
-) {
-    let Some(hd) = hc.hub_descriptor(hs) else {
+) -> Option<HubDev> {
+    // Hub 的 class 请求（GET_DESCRIPTOR hub）在部分 USB3 Hub 上要求设备已配置；
+    // 未配置时会被 STALL（EP0 cc=6）。先 SET_CONFIGURATION，再读 Hub 描述符。
+    if !hc.control(
+        &mut hs,
+        0x00,
+        9,
+        d.iface.config_value as u16,
+        0,
+        0,
+        false,
+        0,
+    ) {
+        println("xhci: hub SET_CONFIGURATION FAILED");
+    }
+    let Some(hd) = hc.hub_descriptor(&mut hs) else {
         println("xhci: hub descriptor FAILED");
-        return;
+        let _ = hc.simple_cmd(TRB_DISABLE_SLOT, hs.slot, 0);
+        return None;
     };
     print("xhci: hub ports=");
     print_u64(hd.ports as u64);
@@ -1999,14 +3067,18 @@ fn scan_hub(
     println("");
 
     let think = ((hd.chars >> 4) & 0x3) as u8;
-    if !hc.update_hub_ctx(hs, d.dev_proto, hd.ports, think) {
+    if !hc.update_hub_ctx(&mut hs, d.dev_proto, hd.ports, think) {
         println("xhci: hub Evaluate Context FAILED (continuing)");
     }
 
     // 给所有端口上电，然后等 bPwrOn2PwrGood * 2 ms（上限 1 s）。
     let mut q = 1u8;
     while q <= hd.ports {
-        let _ = hc.hub_set_feature(hs, q as u16, HUB_PORT_POWER);
+        if !hc.hub_set_feature(&mut hs, q as u16, HUB_PORT_POWER) {
+            print("xhci: hub port ");
+            print_u64(q as u64);
+            println(" POWER request FAILED");
+        }
         q += 1;
     }
     let mut wait_ms = (hd.pwr_good as u32) * 2;
@@ -2019,14 +3091,15 @@ fn scan_hub(
 
     // Route String 每层只有 4 位：下游端口号 > 15 的 Hub 不支持（本里程碑足够）。
     let nports = if hd.ports > 15 { 15 } else { hd.ports };
+    let mut downstream_ccs = 0u32;
     let mut q = 1u8;
     while q <= nports {
         // 上电后设备可能几百毫秒才出现；空端口不打印，避免 8 行噪音。
         let mut st = 0u32;
         let mut seen = false;
         let mut t = 0u32;
-        while t < 200 {
-            if let Some(v) = hc.hub_port_status(hs, q as u16) {
+        while t < 500 {
+            if let Some(v) = hc.hub_port_status(&mut hs, q as u16) {
                 st = v;
                 seen = true;
                 if v & HUB_CCS != 0 {
@@ -2036,10 +3109,23 @@ fn scan_hub(
             sys_sleep(1);
             t += 1;
         }
-        if !seen || st & HUB_CCS == 0 {
+        if !seen {
+            print("xhci: hub port ");
+            print_u64(q as u64);
+            println(" status request FAILED (no reply)");
             q += 1;
             continue;
         }
+        if st & HUB_CCS == 0 {
+            print("xhci: hub port ");
+            print_u64(q as u64);
+            print(" no-connect status=0x");
+            print_hex(st as u64);
+            println("");
+            q += 1;
+            continue;
+        }
+        downstream_ccs |= 1u32 << (q - 1);
         census.connected += 1;
         print("xhci: hub port ");
         print_u64(q as u64);
@@ -2047,7 +3133,7 @@ fn scan_hub(
         print_hex(st as u64);
         println("");
 
-        let Some(st2) = hc.hub_reset_port(hs, q) else {
+        let Some(st2) = hc.hub_reset_port(&mut hs, q) else {
             print("xhci: hub port ");
             print_u64(q as u64);
             println(" reset FAILED");
@@ -2097,14 +3183,23 @@ fn scan_hub(
             via_hub: true,
         };
 
+        let Some(group) = alloc.take() else {
+            print("xhci: hub port ");
+            print_u64(q as u64);
+            println(" no-free-slot");
+            census.errors += 1;
+            q += 1;
+            continue;
+        };
         let mut ds = Slot::new(hc, group);
-        match enumerate_port(hc, &mut ds, q as u32, speed, topo, Some((hs, q))) {
+        match enumerate_port(hc, &mut ds, q as u32, speed, topo, Some((&mut hs, q)), true) {
             Some(dd) => {
                 let kind = census_kind(&dd);
                 census_line(idx, &dd, kind);
                 match kind {
                     "storage" => census.storage += 1,
                     "hid" => census.hid += 1,
+                    "net" => census.net += 1,
                     "hub" => census.hub += 1,
                     _ => census.other += 1,
                 }
@@ -2134,6 +3229,11 @@ fn scan_hub(
                             ctrl: idx as usize,
                             group,
                             port: dd.root_port,
+                            hub: Some(HubRef {
+                                ctrl: idx as usize,
+                                root_port,
+                                port: q,
+                            }),
                             slot: ds,
                             cap_sectors,
                             dead: false,
@@ -2144,6 +3244,11 @@ fn scan_hub(
                             ctrl: idx as usize,
                             group,
                             port: dd.root_port,
+                            hub: Some(HubRef {
+                                ctrl: idx as usize,
+                                root_port,
+                                port: q,
+                            }),
                             slot: ds,
                             dead: false,
                             dci: hid_dci,
@@ -2153,6 +3258,7 @@ fn scan_hub(
                     }
                     _ => {
                         let _ = hc.simple_cmd(TRB_DISABLE_SLOT, ds.slot, 0);
+                        alloc.release(group);
                     }
                 }
             }
@@ -2165,22 +3271,48 @@ fn scan_hub(
                 print_hex(route as u64);
                 println(" result=enum-fail");
                 census.errors += 1;
+                alloc.release(group);
                 probe_line_port(idx, q as u32, speed, "desc-fail");
             }
         }
         q += 1;
     }
+
+    Some(HubDev {
+        ctrl: idx as usize,
+        group: hub_group,
+        root_port,
+        slot: hs,
+        ports: hd.ports,
+        proto: d.dev_proto,
+        think,
+        dead: false,
+        port_ccs: downstream_ccs,
+        port_pending: 0,
+        churn: 0,
+        quiet: 0,
+    })
 }
 
 /// 链路训练完成之后的后半段：打印端口 → 逐端口寻址/普查 → 识别并配置存储 / HID。
 ///
-/// 每台控制器最多保留两个 slot（一个存储 + 一个 HID），两者都在同一次端口遍历里配好，
-/// 不再"普查一次、再挑一个端口重配一次"。census 行与汇总计数保持不变。
+/// 每台控制器用 `SlotAlloc` 分配 slot 页组（存储 + HID + Hub + 下游设备共享），
+/// 全部在同一次端口遍历里配好，不再"普查一次、再挑一个端口重配一次"。
+/// census 行与汇总计数保持不变。
 fn probe_started(hc: &mut Xhci, idx: u32, census: &mut Census) -> Probed {
     let op = hc.op;
     let num_ports = hc.num_ports;
     // 端口数要在“本控制器有没有插设备”之前统计：空控制器的端口也属于整机拓扑。
     census.ports += num_ports;
+    let mut pc = 1u32;
+    while pc <= num_ports && pc < 256 {
+        match hc.port_proto(pc) {
+            2 => census.usb3_ports += 1,
+            1 => census.usb2_ports += 1,
+            _ => {}
+        }
+        pc += 1;
+    }
 
     let mut present = false;
     print("xhci: ctrl#");
@@ -2217,8 +3349,8 @@ fn probe_started(hc: &mut Xhci, idx: u32, census: &mut Census) -> Probed {
     }
 
     let mut out = Probed::default();
-    // 已经保留的 slot 组数（每组页只给一台设备用）；用满后不再寻址新设备。
-    let mut next_group = 0usize;
+    // slot 页组分配器（每组页只给一台设备用）；用满后不再寻址新设备。
+    let mut alloc = SlotAlloc::default();
     let mut cp = 1u32;
     while cp <= num_ports {
         let reg = op + OP_PORT_BASE + ((cp as u64 - 1) * OP_PORT_STRIDE);
@@ -2243,8 +3375,7 @@ fn probe_started(hc: &mut Xhci, idx: u32, census: &mut Census) -> Probed {
             continue;
         }
         let speed = (sc >> 10) & 0xF;
-        if next_group >= SLOT_GROUPS {
-            // 本里程碑只支持每台控制器 2 台设备：再多也不寻址（避免破坏已配置的 slot）。
+        let Some(group) = alloc.take() else {
             print("xhci: census ctrl#");
             print_u64(idx as u64);
             print(" port=");
@@ -2253,7 +3384,7 @@ fn probe_started(hc: &mut Xhci, idx: u32, census: &mut Census) -> Probed {
             census.other += 1;
             cp += 1;
             continue;
-        }
+        };
 
         print("xhci: port ");
         print_u64(cp as u64);
@@ -2268,8 +3399,8 @@ fn probe_started(hc: &mut Xhci, idx: u32, census: &mut Census) -> Probed {
             root_port: cp,
             ..Default::default()
         };
-        let mut s = Slot::new(hc, next_group);
-        match enumerate_port(hc, &mut s, cp, speed, topo, None) {
+        let mut s = Slot::new(hc, group);
+        match enumerate_port(hc, &mut s, cp, speed, topo, None, true) {
             Some(d) => {
                 let kind = census_kind(&d);
                 census_line(idx, &d, kind);
@@ -2277,18 +3408,27 @@ fn probe_started(hc: &mut Xhci, idx: u32, census: &mut Census) -> Probed {
                     "storage" => census.storage += 1,
                     "hid" => census.hid += 1,
                     "hub" => census.hub += 1,
+                    "net" => census.net += 1,
                     _ => census.other += 1,
                 }
                 log_product_string(hc, &mut s, d.prod_idx);
                 print_diag(&d);
                 if kind == "hub" {
-                    // Hub 自己占一组 slot 页，下游设备再占一组；只有一层。
-                    if next_group + 2 <= SLOT_GROUPS {
-                        scan_hub(hc, idx, &mut s, &d, next_group + 1, census, &mut out);
-                        next_group += 2;
+                    // Hub 自己占一组 slot 页，下游每台设备再各占一组；只有一层。
+                    let free = out.hubs.iter().position(|h| h.is_none());
+                    if let Some(hub_index) = free {
+                        let hub_group = group;
+                        let hub_res =
+                            scan_hub(hc, idx, s, hub_group, &d, cp, &mut alloc, census, &mut out);
+                        match hub_res {
+                            Some(hub) => out.hubs[hub_index] = Some(hub),
+                            // Hub 描述符失败：回收 Hub 自己的组。
+                            None => alloc.release(hub_group),
+                        }
                     } else {
-                        println("xhci: hub found but no free slot pair for downstream");
+                        println("xhci: hub found but no free hub slot");
                         let _ = hc.simple_cmd(TRB_DISABLE_SLOT, s.slot, 0);
+                        alloc.release(group);
                     }
                     cp += 1;
                     continue;
@@ -2297,6 +3437,7 @@ fn probe_started(hc: &mut Xhci, idx: u32, census: &mut Census) -> Probed {
                 let mut hid_dci = 0u32;
                 let mut keep_storage = false;
                 let mut keep_hid = false;
+                let mut net_cfg = None;
                 if kind == "storage" && out.storage.is_none() {
                     if let Some(cap) = config_storage(hc, &mut s, idx, &d) {
                         cap_sectors = cap;
@@ -2307,35 +3448,56 @@ fn probe_started(hc: &mut Xhci, idx: u32, census: &mut Census) -> Probed {
                         hid_dci = dci;
                         keep_hid = true;
                     }
+                } else if kind == "net" && out.net.is_none() {
+                    net_cfg = config_net(hc, &mut s, idx, &d);
                 }
-                match (keep_storage, keep_hid) {
-                    (true, _) => {
-                        out.storage = Some(StorageDev {
-                            ctrl: idx as usize,
-                            group: next_group,
-                            port: cp,
-                            slot: s,
-                            cap_sectors,
-                            dead: false,
-                        });
-                        next_group += 1;
-                    }
-                    (_, true) => {
-                        out.keyboard = Some(KeyboardDev {
-                            ctrl: idx as usize,
-                            group: next_group,
-                            port: cp,
-                            slot: s,
-                            dead: false,
-                            dci: hid_dci,
-                            prev: [0u8; 6],
-                            armed: false,
-                        });
-                        next_group += 1;
-                    }
-                    _ => {
-                        let _ = hc.simple_cmd(TRB_DISABLE_SLOT, s.slot, 0);
-                    }
+                if keep_storage {
+                    out.storage = Some(StorageDev {
+                        ctrl: idx as usize,
+                        group,
+                        port: cp,
+                        hub: None,
+                        slot: s,
+                        cap_sectors,
+                        dead: false,
+                    });
+                } else if keep_hid {
+                    out.keyboard = Some(KeyboardDev {
+                        ctrl: idx as usize,
+                        group,
+                        port: cp,
+                        hub: None,
+                        slot: s,
+                        dead: false,
+                        dci: hid_dci,
+                        prev: [0u8; 6],
+                        armed: false,
+                    });
+                } else if let Some((mac, mode, notify_dci)) = net_cfg {
+                    out.net = Some(NetDev {
+                        ctrl: idx as usize,
+                        group,
+                        port: cp,
+                        hub: None,
+                        slot: s,
+                        mode,
+                        mac,
+                        comm_iface: d.iface.comm_iface,
+                        data_iface: d.iface.data_iface,
+                        rx_va: hc.dma_va + NET_RX_PAGE * PAGE,
+                        rx_pa: hc.dma_pa + NET_RX_PAGE * PAGE,
+                        tx_va: hc.dma_va + NET_TX_PAGE * PAGE,
+                        tx_pa: hc.dma_pa + NET_TX_PAGE * PAGE,
+                        notify_dci,
+                        rx_armed: false,
+                        rx_len: 0,
+                        rx_buf: [0; NET_MAX_FRAME],
+                        dead: false,
+                        req_id: 1,
+                    });
+                } else {
+                    let _ = hc.simple_cmd(TRB_DISABLE_SLOT, s.slot, 0);
+                    alloc.release(group);
                 }
             }
             None => {
@@ -2345,20 +3507,21 @@ fn probe_started(hc: &mut Xhci, idx: u32, census: &mut Census) -> Probed {
                 print_u64(cp as u64);
                 println(" result=enum-fail");
                 census.errors += 1;
+                alloc.release(group);
                 probe_line_port(idx, cp, speed, "desc-fail");
             }
         }
         cp += 1;
     }
 
-    if out.storage.is_none() && out.keyboard.is_none() {
+    if out.storage.is_none() && out.keyboard.is_none() && out.net.is_none() {
         print("xhci: ctrl#");
         print_u64(idx as u64);
         println(": no supported USB device");
         probe_line(idx, 0, 0, "no-device");
     }
     // 记下本控制器已占用的 slot 组，供运行期热插拔找空位。
-    hc.hotplug_used = next_group as u32;
+    hc.hotplug_used = alloc.used;
     out
 }
 
@@ -2379,6 +3542,26 @@ impl Xhci {
             self.port_ccs[i] |= bit;
         } else {
             self.port_ccs[i] &= !bit;
+        }
+    }
+
+    /// 该根端口是否「保住了」一台无法投入使用的设备（只有 1..=32 号端口纳入管理）。
+    fn port_is_held(&self, p: u32) -> bool {
+        (1..=32).contains(&p) && (self.port_held >> (p - 1)) & 1 != 0
+    }
+
+    /// 放掉某端口保住的 slot 与分组（设备真的断开时调用）。
+    fn release_held(&mut self, p: u32) {
+        if !(1..=32).contains(&p) {
+            return;
+        }
+        let i = (p - 1) as usize;
+        if (self.port_held >> i) & 1 != 0 {
+            let _ = self.simple_cmd(TRB_DISABLE_SLOT, self.port_held_slot[i] as u32, 0);
+            self.hotplug_used &= !(1u32 << self.port_held_group[i]);
+            self.port_held &= !(1u32 << i);
+            self.port_fail[i] = 0;
+            self.port_cooldown[i] = 0;
         }
     }
 
@@ -2410,6 +3593,8 @@ impl Xhci {
         print_u64(p as u64);
         print(" ccs=");
         print_u64(ccs as u64);
+        print(" proto=");
+        print_u64(self.port_proto(p) as u64);
         println("");
     }
 
@@ -2421,6 +3606,41 @@ impl Xhci {
         print_u64(p as u64);
         print(" ");
         println(note);
+    }
+
+    /// 把一台「已寻址但无法投入使用」的设备连同它的 slot **原样保留**在该根端口上，
+    /// 并打印一行带设备身份的结论。
+    ///
+    /// 关键点：**不禁用 slot、不释放分组、不再复位**。xHCI 的 Disable Slot 会让设备
+    /// 掉线并重新枚举；真机上这一下会让 Android 判定 USB 不稳而自动关掉 USB 网络共享，
+    /// 并且形成「断开-重连-复位」风暴、把键盘输入饿死。把设备留在「已寻址」状态后主机
+    /// 就不再碰它，直到它真的断开（`hotplug_poll` 里 ccs=0 时 `release_held`）。
+    fn hold_device(&mut self, idx: u32, p: u32, s: &Slot, g: usize, d: &Enumerated, reason: &str) {
+        // 隔离位图只覆盖 1..=32 号根端口；超出范围时退化为「禁用 slot + 释放分组」，
+        // 避免资源泄漏（这种端口本身也很罕见）。
+        if !(1..=32).contains(&p) {
+            let _ = self.simple_cmd(TRB_DISABLE_SLOT, s.slot, 0);
+            self.hotplug_used &= !(1u32 << g);
+            self.hotplug_note(idx, p, reason);
+            return;
+        }
+        let i = (p - 1) as usize;
+        self.port_held |= 1u32 << i;
+        self.port_held_slot[i] = s.slot as u8;
+        self.port_held_group[i] = g as u8;
+        print("xhci: hotplug ctrl#");
+        print_u64(idx as u64);
+        print(" port=");
+        print_u64(p as u64);
+        print(" ");
+        print(reason);
+        print(" class=0x");
+        print_hex(d.dev_class as u64);
+        print(" vid=0x");
+        print_hex(d.vid as u64);
+        print(" pid=0x");
+        print_hex(d.pid as u64);
+        println(" -> held (addressed, untouched until unplug)");
     }
 
     /// 找一组空闲 slot 页。没有空位时只复用本控制器上已断开（dead）设备的组 ——
@@ -2474,7 +3694,9 @@ impl Xhci {
         p: u32,
         storage: &mut Option<StorageDev>,
         keyboard: &mut Option<KeyboardDev>,
-    ) {
+        net: &mut Option<NetDev>,
+        hubs: &mut [Option<HubDev>; HUB_SLOTS],
+    ) -> bool {
         let reg = self.op + OP_PORT_BASE + ((p as u64 - 1) * OP_PORT_STRIDE);
         let mut sc = rd32(reg);
         if !port_ready(sc) {
@@ -2482,12 +3704,12 @@ impl Xhci {
         }
         if !port_ready(sc) {
             self.hotplug_note(idx, p, "result=link-fail");
-            return;
+            return false;
         }
         let speed = (sc >> 10) & 0xF;
         let Some(g) = self.hotplug_alloc_group(idx, storage, keyboard) else {
             self.hotplug_note(idx, p, "result=no-free-slot");
-            return;
+            return false;
         };
         let topo = Topo {
             route: 0,
@@ -2495,11 +3717,17 @@ impl Xhci {
             ..Default::default()
         };
         let mut s = Slot::new(self, g);
-        let Some(d) = enumerate_port(self, &mut s, p, speed, topo, None) else {
+        // 热插拔枚举收紧到 400 ms：坏设备/半插状态最多卡 3 次，不再 2 s×N。
+        let saved_timeout = self.io_timeout_ms;
+        self.io_timeout_ms = 400;
+        let d = enumerate_port(self, &mut s, p, speed, topo, None, false);
+        self.io_timeout_ms = saved_timeout;
+        let Some(d) = d else {
             self.hotplug_used &= !(1u32 << g);
             self.hotplug_note(idx, p, "result=enum-fail");
-            return;
+            return false;
         };
+        let mut kept = false;
         match census_kind(&d) {
             "storage" if storage.is_none() => {
                 if let Some(cap_sectors) = config_storage(self, &mut s, idx, &d) {
@@ -2507,14 +3735,15 @@ impl Xhci {
                         ctrl: idx as usize,
                         group: g,
                         port: p,
+                        hub: None,
                         slot: s,
                         cap_sectors,
                         dead: false,
                     });
                     self.hotplug_note(idx, p, "result=storage");
+                    kept = true;
                 } else {
-                    self.hotplug_release(g, &mut s);
-                    self.hotplug_note(idx, p, "result=storage-fail");
+                    self.hold_device(idx, p, &s, g, &d, "result=storage-fail");
                 }
             }
             "hid" if keyboard.is_none() => {
@@ -2523,6 +3752,7 @@ impl Xhci {
                         ctrl: idx as usize,
                         group: g,
                         port: p,
+                        hub: None,
                         slot: s,
                         dead: false,
                         dci,
@@ -2532,20 +3762,115 @@ impl Xhci {
                     k.arm(self);
                     *keyboard = Some(k);
                     self.hotplug_note(idx, p, "result=hid");
+                    kept = true;
                 } else {
-                    self.hotplug_release(g, &mut s);
-                    self.hotplug_note(idx, p, "result=hid-fail");
+                    self.hold_device(idx, p, &s, g, &d, "result=hid-fail");
+                }
+            }
+            "net" if net.is_none() => {
+                if let Some((mac, mode, notify_dci)) = config_net(self, &mut s, idx, &d) {
+                    let mut n = NetDev {
+                        ctrl: idx as usize,
+                        group: g,
+                        port: p,
+                        hub: None,
+                        slot: s,
+                        mode,
+                        mac,
+                        comm_iface: d.iface.comm_iface,
+                        data_iface: d.iface.data_iface,
+                        rx_va: self.dma_va + NET_RX_PAGE * PAGE,
+                        rx_pa: self.dma_pa + NET_RX_PAGE * PAGE,
+                        tx_va: self.dma_va + NET_TX_PAGE * PAGE,
+                        tx_pa: self.dma_pa + NET_TX_PAGE * PAGE,
+                        notify_dci,
+                        rx_armed: false,
+                        rx_len: 0,
+                        rx_buf: [0; NET_MAX_FRAME],
+                        dead: false,
+                        req_id: 1,
+                    };
+                    n.arm_rx(self);
+                    *net = Some(n);
+                    self.hotplug_note(idx, p, "result=net");
+                    notify_net_link_up(mac);
+                    kept = true;
+                } else {
+                    self.hold_device(idx, p, &s, g, &d, "result=net-fail");
                 }
             }
             "hub" => {
-                self.hotplug_release(g, &mut s);
-                self.hotplug_note(idx, p, "result=hub-unsupported");
+                // 运行期插入的 Hub：保留它的 slot，并把当前已插在下游的设备一并枚举。
+                // 同一根端口若还残留旧 Hub（20 轮内拔插），先作废旧子树，避免一端口两 Hub。
+                let mut old = 0usize;
+                while old < HUB_SLOTS {
+                    let same = hubs[old]
+                        .as_ref()
+                        .map(|h| h.ctrl == idx as usize && h.root_port == p)
+                        .unwrap_or(false);
+                    if same {
+                        if let Some(h) = hubs[old].take() {
+                            self.detach_hub_subtree(h.ctrl, h.root_port, storage, keyboard);
+                            let _ = self.simple_cmd(TRB_DISABLE_SLOT, h.slot.slot, 0);
+                            self.hotplug_used &= !(1u32 << h.group);
+                        }
+                        break;
+                    }
+                    old += 1;
+                }
+                let free = hubs.iter().position(|h| h.is_none());
+                let Some(hi) = free else {
+                    self.hotplug_release(g, &mut s);
+                    self.hotplug_note(idx, p, "result=hub-fail");
+                    return false;
+                };
+                let mut alloc = SlotAlloc {
+                    used: self.hotplug_used,
+                };
+                let mut out = Probed::default();
+                let hub = scan_hub(
+                    self,
+                    idx,
+                    s,
+                    g,
+                    &d,
+                    p,
+                    &mut alloc,
+                    &mut Census::default(),
+                    &mut out,
+                );
+                match hub {
+                    Some(h) => {
+                        hubs[hi] = Some(h);
+                        if storage.is_none() {
+                            *storage = out.storage;
+                        }
+                        if keyboard.is_none() {
+                            *keyboard = out.keyboard;
+                        }
+                        self.hotplug_used = alloc.used;
+                        self.hotplug_note(idx, p, "result=hub");
+                        kept = true;
+                    }
+                    None => {
+                        self.hotplug_used &= !(1u32 << g);
+                        self.hotplug_note(idx, p, "result=hub-fail");
+                    }
+                }
             }
-            _ => {
-                self.hotplug_release(g, &mut s);
-                self.hotplug_note(idx, p, "result=other");
+            kind => {
+                // 真正不支持的设备（手机 MTP/充电等类描述符不是存储/HID/网络/hub）才保留；
+                // 见 [`Self::hold_device`] 的说明。
+                if kind == "other" {
+                    self.hold_device(idx, p, &s, g, &d, "result=other");
+                } else {
+                    // 同类设备已经有一台（驱动只保留一台存储/一个键盘/一条网络）：这是
+                    // 资源策略，不是设备坏 —— 同样保留 slot、不再复位，只记一行。
+                    self.hold_device(idx, p, &s, g, &d, "result=already-have-that-kind");
+                }
             }
         }
+        kept
     }
 
     /// 设备拔出：标记正在服务的设备为 dead（后续请求直接失败，不 panic）。
@@ -2555,6 +3880,7 @@ impl Xhci {
         p: u32,
         storage: &mut Option<StorageDev>,
         keyboard: &mut Option<KeyboardDev>,
+        net: &mut Option<NetDev>,
     ) {
         if let Some(k) = keyboard.as_mut() {
             if k.ctrl == idx as usize && k.port == p {
@@ -2564,6 +3890,19 @@ impl Xhci {
         if let Some(s) = storage.as_mut() {
             if s.ctrl == idx as usize && s.port == p {
                 s.dead = true;
+            }
+        }
+        let drop_net = net
+            .as_ref()
+            .map(|n| n.ctrl == idx as usize && n.port == p)
+            .unwrap_or(false);
+        if drop_net {
+            if let Some(n) = net.take() {
+                let _ = self.simple_cmd(TRB_DISABLE_SLOT, n.slot.slot, 0);
+                self.hotplug_used &= !(1u32 << n.group);
+                // 必须通知协议栈链路已断：否则它会保留旧的 up 状态与地址，
+                // 手机重枚举后新的 UP 通知被"已经 up"挡掉，DHCP 再也不会重来。
+                notify_net_link_down(n.mac);
             }
         }
         self.hotplug_note(idx, p, "removed");
@@ -2576,9 +3915,19 @@ impl Xhci {
         idx: u32,
         storage: &mut Option<StorageDev>,
         keyboard: &mut Option<KeyboardDev>,
+        net: &mut Option<NetDev>,
+        hubs: &mut [Option<HubDev>; HUB_SLOTS],
     ) {
         if !self.hotplug_synced {
             self.hotplug_baseline();
+        }
+        self.hotplug_tick = self.hotplug_tick.wrapping_add(1);
+        if self.hotplug_quiet > 0 {
+            self.hotplug_quiet -= 1;
+            if self.hotplug_quiet == 0 {
+                self.hotplug_churn = 0;
+            }
+            return;
         }
         let mut p = 1u32;
         while p <= self.num_ports && p <= 256 {
@@ -2587,25 +3936,393 @@ impl Xhci {
             let ccs = sc & PORT_CCS != 0;
             let changed = sc & (PORT_CSC | PORT_PRC) != 0;
             let last = self.port_ccs_get(p);
+            // 「已寻址但无法投入使用」的设备：**只清变化位，绝不复位、绝不禁用 slot**。
+            // 主机把它留在已寻址状态后就不再碰它 —— 复位/禁用 slot 会让设备掉线重枚举，
+            // 真机上正是它让 Android 关掉 USB 网络共享、并把键盘输入饿死。
+            if self.port_is_held(p) {
+                if changed {
+                    port_write(reg, sc, PORT_CSC | PORT_PRC);
+                }
+                if ccs {
+                    self.port_ccs_set(p, true);
+                } else {
+                    // 设备真的断开了（拔线 / 手机切换 USB 模式）：释放这个 slot 与分组，
+                    // 让下一次 ccs=1 能按新设备 / 新 USB 模式重新枚举。
+                    self.release_held(p);
+                    self.port_ccs_set(p, false);
+                    self.hotplug_note(idx, p, "held device released (unplugged)");
+                }
+                p += 1;
+                continue;
+            }
+            // 冷却期内连日志、枚举都不做：只清变化位。
+            // 设备真被拔掉（ccs=0）时仍把基线清零，这样冷却结束后重新插入还能枚举。
+            if p <= 32 && self.hotplug_tick < self.port_cooldown[(p - 1) as usize] {
+                if changed {
+                    port_write(reg, sc, PORT_CSC | PORT_PRC);
+                }
+                if !ccs {
+                    self.port_ccs_set(p, false);
+                }
+                p += 1;
+                continue;
+            }
             if !changed && ccs == last {
                 p += 1;
                 continue;
             }
-            self.hotplug_log(idx, p, ccs);
             port_write(reg, sc, PORT_CSC | PORT_PRC);
             self.port_ccs_set(p, ccs);
             if ccs == last {
-                // 只是复位完成（PRC）或残留变化位，设备身份没有变化。
+                // 只是复位完成（PRC）或残留变化位，设备身份没有变化 —— 不打日志。
                 p += 1;
                 continue;
             }
+            self.hotplug_churn = self.hotplug_churn.saturating_add(1);
+            if self.hotplug_churn > 8 {
+                if self.hotplug_quiet == 0 {
+                    print("xhci: ctrl#");
+                    print_u64(idx as u64);
+                    print(" root port flapping, suppressing for a while");
+                    println("");
+                    self.hotplug_quiet = 200;
+                }
+                p += 1;
+                continue;
+            }
+            self.hotplug_log(idx, p, ccs);
             if ccs {
-                self.hotplug_attach(idx, p, storage, keyboard);
+                if self.hotplug_attach(idx, p, storage, keyboard, net, hubs) {
+                    if p <= 32 {
+                        self.port_fail[(p - 1) as usize] = 0;
+                    }
+                } else if p <= 32 {
+                    // 枚举失败：按失败次数指数退避（400 → 6400 轮）。
+                    // 「已寻址但用不了」的设备（other / *-fail）已在 `hold_device` 里
+                    // 保住 slot 并跳过（不会再走到这里）；这里只兜底真正的枚举失败
+                    // （链路/寻址失败），避免每个周期重试。
+                    let i = (p - 1) as usize;
+                    let f = self.port_fail[i];
+                    self.port_fail[i] = f.saturating_add(1);
+                    self.port_cooldown[i] = self.hotplug_tick + (400u64 << f.min(4));
+                }
             } else {
-                self.hotplug_detach(idx, p, storage, keyboard);
+                self.hotplug_detach(idx, p, storage, keyboard, net);
+                // 这里**不**清零 port_fail：设备每断一次就清零会让指数退避永远停在
+                // 400 个周期 —— 正是重枚举风暴停不下来、输入一直饿死的直接原因。
+                // 退避只在「成功枚举」或「隔离解除（设备真的离开）」时清零。
             }
             p += 1;
         }
+    }
+
+    /// 轮询一台控制器名下的所有 Hub 下游端口（比根端口轮询慢，由调用方隔轮触发）。
+    fn hub_poll_all(
+        &mut self,
+        idx: u32,
+        hubs: &mut [Option<HubDev>; HUB_SLOTS],
+        storage: &mut Option<StorageDev>,
+        keyboard: &mut Option<KeyboardDev>,
+    ) {
+        let mut hi = 0usize;
+        while hi < HUB_SLOTS {
+            let belongs = hubs[hi]
+                .as_ref()
+                .map(|h| h.ctrl == idx as usize)
+                .unwrap_or(false);
+            if belongs {
+                self.hub_poll(hi, hubs, storage, keyboard);
+            }
+            hi += 1;
+        }
+    }
+
+    /// 轮询单个 Hub：根端口还在吗 → 下游端口 CCS 有变化就接入/拔出。
+    fn hub_poll(
+        &mut self,
+        hi: usize,
+        hubs: &mut [Option<HubDev>; HUB_SLOTS],
+        storage: &mut Option<StorageDev>,
+        keyboard: &mut Option<KeyboardDev>,
+    ) {
+        let Some(mut hub) = hubs[hi].take() else {
+            return;
+        };
+        if hub.dead {
+            // 已拔出的 Hub 不再占用整机 Hub 表位，后续重插可以复用。
+            hubs[hi] = None;
+            return;
+        }
+        // 根端口被拔：整个 Hub 子树作废，并回收所有组。
+        let root_reg = self.op + OP_PORT_BASE + ((hub.root_port as u64 - 1) * OP_PORT_STRIDE);
+        if rd32(root_reg) & PORT_CCS == 0 {
+            self.detach_hub_subtree(hub.ctrl, hub.root_port, storage, keyboard);
+            let _ = self.simple_cmd(TRB_DISABLE_SLOT, hub.slot.slot, 0);
+            hub.dead = true;
+            self.hotplug_used &= !(1u32 << hub.group);
+            print("xhci: hub ctrl#");
+            print_u64(hub.ctrl as u64);
+            print(" port=");
+            print_u64(hub.root_port as u64);
+            println(" removed");
+            hubs[hi] = None;
+            return;
+        }
+
+        if hub.quiet > 0 {
+            // 抖动静默期：连下游 GET_PORT_STATUS 都不发，彻底让出控制器。
+            hub.quiet -= 1;
+            if hub.quiet == 0 {
+                hub.churn = 0;
+            }
+            hubs[hi] = Some(hub);
+            return;
+        }
+        let ports = if hub.ports > 15 { 15 } else { hub.ports };
+        let mut p = 1u8;
+        while p <= ports {
+            let Some(st) = self.hub_port_status(&mut hub.slot, p as u16) else {
+                p += 1;
+                continue;
+            };
+            let ccs = st & HUB_CCS != 0;
+            let bit = 1u32 << (p - 1);
+            let last = hub.port_ccs & bit != 0;
+            if ccs != last {
+                if hub.port_pending & bit == 0 {
+                    // 第一次看到变化：先记下，下一轮仍是同一状态才动作（防抖）。
+                    hub.port_pending |= bit;
+                } else {
+                    hub.port_pending &= !bit;
+                    if ccs {
+                        hub.port_ccs |= bit;
+                    } else {
+                        hub.port_ccs &= !bit;
+                    }
+                    hub.churn = hub.churn.saturating_add(1);
+                    if hub.churn > 6 {
+                        // 端口在持续抖动：先静默 600 轮（约 1 分钟），期间不枚举、不打日志。
+                        if hub.quiet == 0 {
+                            print("xhci: hub ctrl#");
+                            print_u64(hub.ctrl as u64);
+                            print(" port=");
+                            print_u64(hub.root_port as u64);
+                            print(" flapping, suppressing for a while");
+                            println("");
+                            hub.quiet = 200;
+                        }
+                    } else {
+                        print("xhci: hub ctrl#");
+                        print_u64(hub.ctrl as u64);
+                        print(" port=");
+                        print_u64(hub.root_port as u64);
+                        print(".");
+                        print_u64(p as u64);
+                        print(" ccs=");
+                        print_u64(ccs as u64);
+                        println("");
+                        if ccs {
+                            self.hub_attach(&mut hub, p, storage, keyboard);
+                        } else {
+                            self.hub_detach(hub.ctrl, hub.root_port, p, storage, keyboard);
+                        }
+                    }
+                }
+            } else if st & (HUB_C_CONNECTION | HUB_C_ENABLE | HUB_C_RESET) != 0 {
+                hub.port_pending &= !bit;
+                // 清掉残留变化位，避免下一轮重复处理。
+                let _ = self.hub_clear_feature(&mut hub.slot, p as u16, HUB_C_PORT_CONNECTION);
+                let _ = self.hub_clear_feature(&mut hub.slot, p as u16, HUB_C_PORT_ENABLE);
+                let _ = self.hub_clear_feature(&mut hub.slot, p as u16, HUB_C_PORT_RESET);
+            }
+            p += 1;
+        }
+        hubs[hi] = Some(hub);
+    }
+
+    /// Hub 下游新设备：复位端口 → 枚举 → 配置存储 / 键盘。
+    fn hub_attach(
+        &mut self,
+        hub: &mut HubDev,
+        port: u8,
+        storage: &mut Option<StorageDev>,
+        keyboard: &mut Option<KeyboardDev>,
+    ) {
+        let Some(st) = self.hub_reset_port(&mut hub.slot, port) else {
+            self.hub_note(hub, port, "reset-fail");
+            return;
+        };
+        if st & HUB_ENABLE == 0 {
+            self.hub_note(hub, port, "not-enabled");
+            return;
+        }
+        let speed = if st & HUB_LOW_SPEED != 0 {
+            2
+        } else if st & HUB_HIGH_SPEED != 0 {
+            3
+        } else {
+            1
+        };
+        let Some(g) = self.hotplug_alloc_group(hub.ctrl as u32, storage, keyboard) else {
+            self.hub_note(hub, port, "no-free-slot");
+            return;
+        };
+        let tt = if hub.proto != 0 && (speed == 1 || speed == 2) {
+            Some((hub.slot.slot as u8, port, hub.think))
+        } else {
+            None
+        };
+        let topo = Topo {
+            route: (port as u32) & 0xF,
+            root_port: hub.root_port,
+            num_ports: 0,
+            hub: false,
+            mtt: false,
+            tt,
+            via_hub: true,
+        };
+        let mut s = Slot::new(self, g);
+        let Some(d) = enumerate_port(
+            self,
+            &mut s,
+            port as u32,
+            speed,
+            topo,
+            Some((&mut hub.slot, port)),
+            false,
+        ) else {
+            self.hotplug_release(g, &mut s);
+            self.hub_note(hub, port, "enum-fail");
+            return;
+        };
+        match census_kind(&d) {
+            "storage" if storage.is_none() => {
+                if let Some(cap_sectors) = config_storage(self, &mut s, hub.ctrl as u32, &d) {
+                    *storage = Some(StorageDev {
+                        ctrl: hub.ctrl,
+                        group: g,
+                        port: hub.root_port,
+                        hub: Some(HubRef {
+                            ctrl: hub.ctrl,
+                            root_port: hub.root_port,
+                            port,
+                        }),
+                        slot: s,
+                        cap_sectors,
+                        dead: false,
+                    });
+                    self.hub_note(hub, port, "result=storage");
+                } else {
+                    self.hotplug_release(g, &mut s);
+                    self.hub_note(hub, port, "storage-fail");
+                }
+            }
+            "hid" if keyboard.is_none() => {
+                if let Some(dci) = config_keyboard(self, &mut s, hub.ctrl as u32, &d) {
+                    let mut k = KeyboardDev {
+                        ctrl: hub.ctrl,
+                        group: g,
+                        port: hub.root_port,
+                        hub: Some(HubRef {
+                            ctrl: hub.ctrl,
+                            root_port: hub.root_port,
+                            port,
+                        }),
+                        slot: s,
+                        dead: false,
+                        dci,
+                        prev: [0u8; 6],
+                        armed: false,
+                    };
+                    k.arm(self);
+                    *keyboard = Some(k);
+                    self.hub_note(hub, port, "result=hid");
+                } else {
+                    self.hotplug_release(g, &mut s);
+                    self.hub_note(hub, port, "hid-fail");
+                }
+            }
+            "hub" => {
+                self.hotplug_release(g, &mut s);
+                self.hub_note(hub, port, "nested-hub-ignored");
+            }
+            _ => {
+                self.hotplug_release(g, &mut s);
+                self.hub_note(hub, port, "other");
+            }
+        }
+    }
+
+    /// Hub 下游设备拔出：标记 dead 并回收组。
+    fn hub_detach(
+        &mut self,
+        ctrl: usize,
+        root_port: u32,
+        port: u8,
+        storage: &mut Option<StorageDev>,
+        keyboard: &mut Option<KeyboardDev>,
+    ) {
+        let who = HubRef {
+            ctrl,
+            root_port,
+            port,
+        };
+        if let Some(k) = keyboard.as_mut() {
+            if k.hub == Some(who) {
+                let _ = self.simple_cmd(TRB_DISABLE_SLOT, k.slot.slot, 0);
+                k.dead = true;
+                self.hotplug_used &= !(1u32 << k.group);
+            }
+        }
+        if let Some(s) = storage.as_mut() {
+            if s.hub == Some(who) {
+                let _ = self.simple_cmd(TRB_DISABLE_SLOT, s.slot.slot, 0);
+                s.dead = true;
+                self.hotplug_used &= !(1u32 << s.group);
+            }
+        }
+        print("xhci: hub ctrl#");
+        print_u64(ctrl as u64);
+        print(" port=");
+        print_u64(port as u64);
+        println(" removed");
+    }
+
+    /// 根端口被拔：Hub 下所有设备一起失效并回收组。
+    fn detach_hub_subtree(
+        &mut self,
+        ctrl: usize,
+        root_port: u32,
+        storage: &mut Option<StorageDev>,
+        keyboard: &mut Option<KeyboardDev>,
+    ) {
+        let belongs = |h: HubRef| h.ctrl == ctrl && h.root_port == root_port;
+        if let Some(k) = keyboard.as_mut() {
+            if k.hub.map(belongs).unwrap_or(false) {
+                let _ = self.simple_cmd(TRB_DISABLE_SLOT, k.slot.slot, 0);
+                k.dead = true;
+                self.hotplug_used &= !(1u32 << k.group);
+            }
+        }
+        if let Some(s) = storage.as_mut() {
+            if s.hub.map(belongs).unwrap_or(false) {
+                let _ = self.simple_cmd(TRB_DISABLE_SLOT, s.slot.slot, 0);
+                s.dead = true;
+                self.hotplug_used &= !(1u32 << s.group);
+            }
+        }
+    }
+
+    /// Hub 事件的一行日志（`hub ctrl#N port=R.P ...`）。
+    fn hub_note(&self, hub: &HubDev, port: u8, note: &str) {
+        print("xhci: hub ctrl#");
+        print_u64(hub.ctrl as u64);
+        print(" port=");
+        print_u64(hub.root_port as u64);
+        print(".");
+        print_u64(port as u64);
+        print(" ");
+        println(note);
     }
 }
 
@@ -2661,7 +4378,7 @@ fn config_storage(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opti
     print_u64(bout.mps as u64);
     println("");
 
-    if !hc.control(s, 0x00, 9, 1, 0, 0, false, 0) {
+    if !hc.control(s, 0x00, 9, d.iface.config_value as u16, 0, 0, false, 0) {
         println("xhci: SET_CONFIGURATION FAILED");
         probe_line(idx, d.vid, d.pid, "storage-setcfg-fail");
         return None;
@@ -2739,7 +4456,7 @@ fn config_keyboard(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opt
     if !d.iface.hid_boot {
         println("xhci: HID is not boot subtype - trying anyway");
     }
-    if !hc.control(s, 0x00, 9, 1, 0, 0, false, 0) {
+    if !hc.control(s, 0x00, 9, d.iface.config_value as u16, 0, 0, false, 0) {
         println("xhci: kbd SET_CONFIGURATION FAILED");
         probe_line(idx, d.vid, d.pid, "hid-setcfg-fail");
         return None;
@@ -2749,12 +4466,19 @@ fn config_keyboard(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opt
         probe_line(idx, d.vid, d.pid, "hid-cfgep-fail");
         return None;
     }
-    // SET_PROTOCOL(boot)；个别键盘不认，仍按 boot report 尝试。
-    if !hc.control(s, 0x21, 0x0B, 0, 0, 0, false, 0) {
-        println("xhci: kbd SET_PROTOCOL FAILED (still trying report format)");
+    // SET_PROTOCOL(boot)；wIndex 必须是 HID 接口号（复合设备里键盘未必在接口 0）。
+    // 个别键盘不认，仍按 boot report 尝试。
+    if !hc.control(s, 0x21, 0x0B, 0, d.iface.hid_iface as u16, 0, false, 0) {
+        print("xhci: kbd SET_PROTOCOL FAILED on iface=");
+        print_u64(d.iface.hid_iface as u64);
+        println(" (still trying boot report)");
     }
     print("xhci: USB HID keyboard ready (port=");
     print_u64(d.port as u64);
+    print(", iface=");
+    print_u64(d.iface.hid_iface as u64);
+    print(", boot=");
+    print_u64(u64::from(d.iface.hid_boot));
     print(", slot=");
     print_u64(s.slot as u64);
     print(", dci=");
@@ -2766,15 +4490,88 @@ fn config_keyboard(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opt
     Some(dci)
 }
 
-/// 域 19 — xhci_srv：多控制器 xHCI 驱动（USB 存储 + HID 键盘）。
+/// MAC 打包成协议栈约定的低 48 位（小端字节序）。
+fn mac_u64(mac: [u8; 6]) -> u64 {
+    (mac[0] as u64)
+        | ((mac[1] as u64) << 8)
+        | ((mac[2] as u64) << 16)
+        | ((mac[3] as u64) << 24)
+        | ((mac[4] as u64) << 32)
+        | ((mac[5] as u64) << 40)
+}
+
+/// 主动告诉 netstack「USB 网络共享链路已就绪」，payload 前 6 字节是 MAC。
+///
+/// 用单向 `send`（不等回复）：协议栈主循环因此不需要周期性同步调用驱动探活，
+/// 驱动忙于热插拔枚举时也不会把 netstack 和 shell 一起卡住。
+fn notify_net_link_up(mac: [u8; 6]) {
+    let mut p = [0u8; 8];
+    let mut i = 0;
+    while i < 6 {
+        p[i] = mac[i];
+        i += 1;
+    }
+    let _ = sys_send_payload(NETSTACK_DOMAIN, NET_LINK_UP_TAG, &p);
+}
+
+/// 告诉 netstack「USB 网络共享链路已断开」：协议栈据此清掉地址与 DHCP 状态，
+/// 等下次 UP 通知时重新发 DISCOVER。payload 带 MAC 便于协议栈定位是哪张网卡。
+fn notify_net_link_down(mac: [u8; 6]) {
+    let mut p = [0u8; 8];
+    let mut i = 0;
+    while i < 6 {
+        p[i] = mac[i];
+        i += 1;
+    }
+    let _ = sys_send_payload(NETSTACK_DOMAIN, NET_LINK_DOWN_TAG, &p);
+}
+
+/// 服务协议栈的帧级 IPC（与 net_srv / e1000 / r8169 同一契约）。
+fn serve_net(net: &mut NetDev, hc: &mut Xhci, msg: &Message) -> u64 {
+    let req: NetReq = unsafe { core::ptr::read_unaligned(msg.payload.as_ptr() as *const NetReq) };
+    match req.op {
+        NET_OP_INFO => mac_u64(net.mac),
+        NET_OP_TX => {
+            if req.buf == 0 || req.len == 0 || req.len > NET_FRAME_MAX {
+                return 0;
+            }
+            if sys_virt_to_phys(req.buf) == 0 {
+                return 0;
+            }
+            let frame =
+                unsafe { core::slice::from_raw_parts(req.buf as *const u8, req.len as usize) };
+            net.send_frame(hc, frame) as u64
+        }
+        NET_OP_RX => {
+            if req.buf == 0 || sys_virt_to_phys(req.buf) == 0 {
+                return 0;
+            }
+            net.poll_fill(hc);
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(req.buf as *mut u8, NET_FRAME_MAX as usize)
+            };
+            net.take_frame(dst) as u64
+        }
+        _ => 0,
+    }
+}
+
+/// 域 19 — xhci_srv：多控制器 xHCI 驱动（USB 存储 + HID 键盘 + 网络共享）。
 pub fn run() {
     let mut storage: Option<StorageDev> = None;
     let mut keyboard: Option<KeyboardDev> = None;
+    let mut net: Option<NetDev> = None;
+    let mut hubs: [Option<HubDev>; HUB_SLOTS] = core::array::from_fn(|_| None);
     let mut census = Census::default();
 
-    // 阶段一：把所有有效控制器的复位/启动/端口上电做完（彼此不等链路训练）。
+    // 阶段一：只做 HCRST（读能力 / 夺 legacy / 复位），**先不编程、不启动**。
+    // 同一 PCI 设备上的多个 xHCI 功能会被彼此的 HCRST 复位，必须等全部复位完再启动。
     let mut ctrls: [Option<Xhci>; libdevice::grant::DEVICE_MULTI_SLOTS as usize] =
         core::array::from_fn(|_| None);
+    // 防御：如果内核授权里出现同一 BAR0 的多个"控制器"（PCI 枚举幽灵），只保留第一个。
+    // 同一物理控制器被初始化两次会互相 HCRST，真机表现就是 Enable Slot 超时 + CRCR=0。
+    let mut seen_bars = [0u64; libdevice::grant::DEVICE_MULTI_SLOTS as usize];
+    let mut seen_n = 0usize;
     let mut slot = 0u32;
     while slot < libdevice::grant::DEVICE_MULTI_SLOTS {
         let g = DeviceGrant::load_at(slot);
@@ -2782,8 +4579,43 @@ pub fn run() {
             slot += 1;
             continue;
         }
+        if g.bar_paddr == 0 || g.bar_paddr == u64::MAX {
+            print("xhci: skip controller at ");
+            print_u64(g.bus as u64);
+            print(":");
+            print_u64(g.dev as u64);
+            print(".");
+            print_u64(g.func as u64);
+            println(" (invalid BAR0)");
+            slot += 1;
+            continue;
+        }
+        if seen_bars[..seen_n].contains(&g.bar_paddr) {
+            print("xhci: skip duplicate controller at ");
+            print_u64(g.bus as u64);
+            print(":");
+            print_u64(g.dev as u64);
+            print(".");
+            print_u64(g.func as u64);
+            print(" bar=0x");
+            print_hex(g.bar_paddr);
+            println("");
+            slot += 1;
+            continue;
+        }
+        seen_bars[seen_n] = g.bar_paddr;
+        seen_n += 1;
         census.ctrls += 1;
         ctrls[slot as usize] = init_controller(&g, slot);
+        slot += 1;
+    }
+
+    // 阶段一b：所有 HCRST 完成后统一编程环 / DCBAA / CRCR 并启动。
+    let mut slot = 0u32;
+    while slot < libdevice::grant::DEVICE_MULTI_SLOTS {
+        if let Some(hc) = ctrls[slot as usize].as_mut() {
+            start_controller(hc, slot);
+        }
         slot += 1;
     }
 
@@ -2795,12 +4627,24 @@ pub fn run() {
     let mut slot = 0u32;
     while slot < libdevice::grant::DEVICE_MULTI_SLOTS {
         if let Some(hc) = ctrls[slot as usize].as_mut() {
-            let p = probe_started(hc, slot, &mut census);
+            let mut p = probe_started(hc, slot, &mut census);
+            let mut pi = 0usize;
+            while pi < HUB_PER_CTRL {
+                if let Some(h) = p.hubs[pi].take() {
+                    if let Some(free) = hubs.iter().position(|x| x.is_none()) {
+                        hubs[free] = Some(h);
+                    }
+                }
+                pi += 1;
+            }
             if storage.is_none() {
                 storage = p.storage;
             }
             if keyboard.is_none() {
                 keyboard = p.keyboard;
+            }
+            if net.is_none() {
+                net = p.net;
             }
         }
         slot += 1;
@@ -2812,12 +4656,18 @@ pub fn run() {
         print_u64(census.ctrls as u64);
         print(" ports=");
         print_u64(census.ports as u64);
+        print(" usb2=");
+        print_u64(census.usb2_ports as u64);
+        print(" usb3=");
+        print_u64(census.usb3_ports as u64);
         print(" connected=");
         print_u64(census.connected as u64);
         print(" storage=");
         print_u64(census.storage as u64);
         print(" hid=");
         print_u64(census.hid as u64);
+        print(" net=");
+        print_u64(census.net as u64);
         print(" hub=");
         print_u64(census.hub as u64);
         print(" other=");
@@ -2827,8 +4677,8 @@ pub fn run() {
         println("");
     }
 
-    if storage.is_none() && keyboard.is_none() {
-        println("xhci: no supported USB device (storage/keyboard), idle");
+    if storage.is_none() && keyboard.is_none() && net.is_none() {
+        println("xhci: no supported USB device (storage/keyboard/net), idle");
         // 一台控制器都没有就没有可轮询的根端口；控制器存在时仍进服务循环，
         // 这样空控制器上后插的设备也能被发现（热插拔不依赖启动时已有设备）。
         if ctrls.iter().all(|c| c.is_none()) {
@@ -2842,9 +4692,17 @@ pub fn run() {
             k.arm(hc);
         }
     }
+    // USB 网络共享：先备好一笔 Bulk-IN。
+    if let Some(n) = net.as_mut() {
+        if let Some(hc) = ctrls[n.ctrl].as_mut() {
+            n.arm_rx(hc);
+        }
+        notify_net_link_up(n.mac);
+    }
 
     // 服务循环：每轮先收 HID 报告，再在**两笔 block 请求之间**做一次根端口热插拔检查，
     // 最后非阻塞收 block_srv 的读/写请求。只有键盘（无存储）时也走这里，空闲睡久一点。
+    let mut hub_tick = 0u32;
     loop {
         if let Some(k) = keyboard.as_mut() {
             if !k.dead {
@@ -2853,11 +4711,23 @@ pub fn run() {
                 }
             }
         }
+        if let Some(n) = net.as_mut() {
+            if !n.dead {
+                if let Some(hc) = ctrls[n.ctrl].as_mut() {
+                    n.poll_fill(hc);
+                }
+            }
+        }
         // 热插拔检查不进入 serve_rw：读 PORTSC / 清 CSC/PRC，新设备在这里完成枚举。
+        hub_tick = hub_tick.wrapping_add(1);
+        let poll_hubs = hub_tick.is_multiple_of(20);
         let mut ci = 0usize;
         while ci < ctrls.len() {
             if let Some(hc) = ctrls[ci].as_mut() {
-                hc.hotplug_poll(ci as u32, &mut storage, &mut keyboard);
+                hc.hotplug_poll(ci as u32, &mut storage, &mut keyboard, &mut net, &mut hubs);
+                if poll_hubs {
+                    hc.hub_poll_all(ci as u32, &mut hubs, &mut storage, &mut keyboard);
+                }
             }
             ci += 1;
         }
@@ -2869,7 +4739,22 @@ pub fn run() {
         };
         let tag = sys_try_recv(&mut msg as *mut Message as *mut u8);
         if tag == u64::MAX {
-            sys_sleep(if storage.is_some() { 1 } else { 5 });
+            sys_sleep(if storage.is_some() || net.is_some() {
+                1
+            } else {
+                5
+            });
+            continue;
+        }
+        if msg.tag == NET_REQ_TAG {
+            let reply = match net.as_mut() {
+                Some(n) => match ctrls[n.ctrl].as_mut() {
+                    Some(hc) => serve_net(n, hc, &msg),
+                    None => 0,
+                },
+                None => 0,
+            };
+            let _ = sys_reply(reply);
             continue;
         }
         if msg.tag != BLOCK_REQ_TAG {

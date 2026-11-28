@@ -156,13 +156,15 @@ pub const VFS_MOUNT_TAG: u64 = 0x4D4E_5441; // "MNTA"
 /// 运行时卸载 tag: payload 为挂载点前缀 (NUL 结尾)。回复 1 / `u64::MAX`。
 pub const VFS_UMOUNT_TAG: u64 = 0x4D4E_5444; // "MNTD"
 /// 运行时挂载**额外卷** tag (M1b 多卷挂载): payload 为 `MountVolReq`。
-/// 由 mount_srv 自动挂到 `/usb<卷号>`。回复挂载槽位号 (1 起), 失败 `u64::MAX`。
+/// 前缀为空时由 mount_srv 自动挂到 `/usb<卷号>`。回复挂载槽位号 (1 起), 失败 `u64::MAX`。
 pub const VFS_MOUNT_VOL_TAG: u64 = 0x4D4E_5456; // "MNTV"
+/// 打印挂载表 (诊断用): mount_srv 把当前所有挂载点写到控制台, 回复 1。
+pub const VFS_MOUNTS_TAG: u64 = 0x4D4E_544C; // "MNTL"
 
 /// 挂载点前缀最大长度 (与 mount_srv 的 `MOUNT_PREFIX_MAX` 一致)。
 pub const MOUNT_PREFIX_MAX: usize = 24;
 
-/// 运行时挂载额外卷的请求 (序列化进 IPC payload, 16 字节)。
+/// 运行时挂载额外卷的请求 (序列化进 IPC payload)。
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MountVolReq {
@@ -170,6 +172,8 @@ pub struct MountVolReq {
     pub domain: u64,
     /// 该服务要额外挂载的**卷号** (block_srv 卷表里的 id; 各服务自己认领的是默认卷)。
     pub vol: u64,
+    /// 挂载点前缀 (绝对路径, NUL 填充); 全 0 = 自动用 `/usb<卷号>`。
+    pub prefix: [u8; MOUNT_PREFIX_MAX],
 }
 
 /// 把服务的额外卷 `vol` 挂到 `/usb<卷号>` (M1b 多卷挂载)。
@@ -178,7 +182,21 @@ pub struct MountVolReq {
 /// 与 block_srv 卷表里的卷号一一对应 (`/usb3` = 卷 3), 便于排查。
 /// 成功返回挂载槽位号 (1 起), 失败 `u64::MAX`。
 pub fn mount_vol(domain: u64, vol: u64) -> u64 {
-    let req = MountVolReq { domain, vol };
+    mount_vol_at(domain, vol, "")
+}
+
+/// 把服务的额外卷 `vol` 挂到指定前缀 (手动挂载)。
+///
+/// `prefix` 为空时退回 [`mount_vol`] 的默认行为 (`/usb<卷号>`)。
+/// 成功返回挂载槽位号 (1 起), 失败 `u64::MAX`。
+pub fn mount_vol_at(domain: u64, vol: u64, prefix: &str) -> u64 {
+    let mut req = MountVolReq {
+        domain,
+        vol,
+        prefix: [0; MOUNT_PREFIX_MAX],
+    };
+    let n = prefix.len().min(MOUNT_PREFIX_MAX);
+    req.prefix[..n].copy_from_slice(&prefix.as_bytes()[..n]);
     let payload = unsafe {
         core::slice::from_raw_parts(
             &req as *const MountVolReq as *const u8,
@@ -186,6 +204,11 @@ pub fn mount_vol(domain: u64, vol: u64) -> u64 {
         )
     };
     sys_call_payload(MOUNT_DOMAIN, VFS_MOUNT_VOL_TAG, payload)
+}
+
+/// 让 mount_srv 把当前挂载表打印到控制台 (`mount` 命令无参数时用), 成功返回 true。
+pub fn mount_dump() -> bool {
+    sys_call_payload(MOUNT_DOMAIN, VFS_MOUNTS_TAG, &[]) == 1
 }
 
 /// 运行时挂载请求 (序列化进 IPC payload, 32 字节)。

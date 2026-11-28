@@ -30,6 +30,7 @@ fn kind_hw_name(kind: u64) -> &'static str {
         NIC_KIND_VIRTIO_NET => "virtio-net",
         NIC_KIND_E1000E => "e1000e",
         NIC_KIND_E1000 => "e1000",
+        NIC_KIND_USB => "usb-tether",
         _ => "nic",
     }
 }
@@ -40,6 +41,7 @@ fn kind_svc_name(kind: u64) -> &'static str {
         NIC_KIND_VIRTIO_NET => "net_srv",
         NIC_KIND_E1000E => "e1000e",
         NIC_KIND_E1000 => "e1000",
+        NIC_KIND_USB => "usb-tether",
         _ => "nic",
     }
 }
@@ -53,6 +55,23 @@ const DEFAULT_DNS: [u8; 4] = [10, 0, 2, 3];
 /// 私有扩展 op（与 `morion::net` 的同名常量逐值对应；避免改动共享的 `common.rs` 契约）：
 /// `sock` 未用，`port` = QTYPE（1=A / 28=AAAA），`len` = 域名长度，`buf` = 域名/结果。
 const NETS_OP_DNS: u64 = 17;
+/// 手动重新发起 DHCP：`sock` = 网卡索引。
+const NETS_OP_DHCP_RENEW: u64 = 18;
+/// 手动设置静态 IPv4：共享页写入 `StaticIp`（nic / ip / mask / gw / dns）。
+const NETS_OP_SET_IP: u64 = 19;
+/// 切回 DHCP：清静态配置并重新 DISCOVER。
+const NETS_OP_SET_DHCP: u64 = 20;
+
+/// `NETS_OP_SET_IP` 的请求体（与 `morion::net::StaticIp` 逐字段一致）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StaticIpReq {
+    nic: u64,
+    ip: [u8; 4],
+    mask: [u8; 4],
+    gw: [u8; 4],
+    dns: [u8; 4],
+}
 
 // ---------------------------------------------------------------------------
 // DHCP 客户端 / 默认路由 / DNS 缓存（N10）
@@ -261,6 +280,10 @@ impl Link {
 }
 
 /// 调一次链路的帧级 ops（`NET_OP_*`）。
+///
+/// ⚠️ 驱动可能在任意时刻向本域发**单向通知**（`NET_LINK_UP_TAG`，见 `net_link_up`）。
+/// 内核的 `call` 只按「发送域」匹配回复，若通知恰好落在等待回复期间，会被当成回复
+/// 返回 —— 这里识别出这种「通知被误当回复」，丢掉并重发一次真正的请求。
 fn link_call(l: &Link, op: u64, len: u64) -> u64 {
     let req = NetReq { op, len, buf: l.io };
     let b = unsafe {
@@ -269,7 +292,14 @@ fn link_call(l: &Link, op: u64, len: u64) -> u64 {
             core::mem::size_of::<NetReq>(),
         )
     };
-    sys_call_payload(l.domain, NET_REQ_TAG, b)
+    let mut tries = 0;
+    loop {
+        let r = sys_call_payload(l.domain, NET_REQ_TAG, b);
+        if r != NET_LINK_UP_TAG || tries >= 2 {
+            return r;
+        }
+        tries += 1;
+    }
 }
 /// 发一帧（帧已构造在链路的共享页里）。
 fn link_tx(l: &Link, len: u64) -> bool {
@@ -343,10 +373,15 @@ impl Stack {
 /// 放 `run()` 的栈帧会超出 32 KiB 用户栈（N7.2 实测溢出 → 触发 pager `map_anon` 失败）。
 static mut STACK: Stack = Stack::zeroed();
 
+/// 「没有可用网卡」时的降级循环。
+///
+/// **绝不能只是 sleep**：客户端用的是同步 IPC (`SYS_CALL`)，服务不回消息它就永远阻塞 ——
+/// 真机症状就是「第一条命令正常，第二条（ping/wget）卡死，Ctrl+C 才回来」。
+/// 与 exfat_srv 的 idle 同理：服务保持存活，对每个请求都回 0（= 不可用），
+/// 让上层立刻拿到失败并打印提示（对应 Linux 的 ENETDOWN 语义）。
 fn idle() -> ! {
-    loop {
-        sys_sleep(500);
-    }
+    // 与其它驱动/服务一致: 降级也要回消息, 否则客户端同步 IPC 会永久阻塞。
+    crate::common::idle_serving()
 }
 
 // ---------------------------------------------------------------------------
@@ -713,6 +748,8 @@ fn dhcp_input(st: &mut Stack, nic: usize, n: u64, now: u64) -> bool {
             st.dhcp[nic].ip = m.ip;
             st.dhcp[nic].server = m.server;
             st.dhcp[nic].state = DHCP_REQUESTING;
+            // 运行期热插拔的链路在主循环里拿 OFFER，REQUEST 由 `dhcp_tick` 补发。
+            st.dhcp[nic].renew_at = now + 50;
             print("netstack: DHCPOFFER ");
             print_ip4(m.ip);
             print(" from ");
@@ -811,6 +848,9 @@ fn dhcp_tick(st: &mut Stack, now: u64) {
             }
         } else if c.state == DHCP_SELECTING && now >= c.renew_at && c.renew_at != 0 {
             let _ = dhcp_send(st, nic, DHCP_DISCOVER);
+            st.dhcp[nic].renew_at = now + 500;
+        } else if c.state == DHCP_REQUESTING && now >= c.renew_at && c.renew_at != 0 {
+            let _ = dhcp_send(st, nic, DHCP_REQUEST);
             st.dhcp[nic].renew_at = now + 500;
         }
         nic += 1;
@@ -3812,6 +3852,90 @@ fn sock_netinfo(st: &Stack, req: &NetSReq) -> u64 {
     count
 }
 
+/// `NETS_OP_DHCP_RENEW`：清掉当前租约状态并重新发 DISCOVER（手动 `dhcp` 命令）。
+fn sock_dhcp_renew(st: &mut Stack, req: &NetSReq, now: u64) -> u64 {
+    let nic = req.sock as usize;
+    if nic >= st.nics || !st.links[nic].up {
+        return 0;
+    }
+    st.dhcp[nic] = DhcpCfg::new();
+    st.links[nic].ip = [0; 4];
+    st.dhcp[nic].state = DHCP_SELECTING;
+    st.dhcp[nic].renew_at = now + 500;
+    let ok = dhcp_send(st, nic, DHCP_DISCOVER);
+    // 第一包发不出去**不等于** DHCP 失败：USB 网卡链路刚 up 时 RNDIS 的 TX
+    // 端点可能还没就绪，`dhcp_tick` 每 500 ms 会继续重发。这里必须回「已受理」，
+    // 否则手动 `dhcp` 会在链路随后自动拿到租约的情况下误报 failed（真机实测）。
+    print("netstack: manual DHCP renew nic=");
+    print_u64(nic as u64);
+    println(if ok {
+        " (DISCOVER sent)"
+    } else {
+        " (DISCOVER queued, retrying every 500ms)"
+    });
+    1
+}
+
+/// `NETS_OP_SET_DHCP`：清静态配置、回到 DHCP（重新 DISCOVER）。
+fn sock_set_dhcp(st: &mut Stack, req: &NetSReq, now: u64) -> u64 {
+    let nic = req.sock as usize;
+    if nic >= st.nics || !st.links[nic].up {
+        return 0;
+    }
+    print("netstack: nic");
+    print_u64(nic as u64);
+    println(" back to DHCP (static config cleared)");
+    sock_dhcp_renew(st, req, now)
+}
+
+/// `NETS_OP_SET_IP`：应用手动静态 IPv4 配置（关闭该网卡的 DHCP 续期）。
+///
+/// 共享页里的 [`StaticIpReq`] 由客户端写好；这里顺带 ARP 学一下网关 MAC，
+/// 否则第一次 ping 会因为"不知道网关 MAC"而发不出帧。
+fn sock_set_ip(st: &mut Stack, req: &NetSReq, now: u64) -> u64 {
+    if req.buf == 0 {
+        return 0;
+    }
+    let c = unsafe { core::ptr::read_unaligned(req.buf as *const StaticIpReq) };
+    let nic = c.nic as usize;
+    if nic >= st.nics || !st.links[nic].up || ip4_is_zero(c.ip) {
+        return 0;
+    }
+    let _ = now;
+    st.dhcp[nic] = DhcpCfg::new();
+    {
+        let d = &mut st.dhcp[nic];
+        d.state = DHCP_BOUND;
+        d.ip = c.ip;
+        d.mask = c.mask;
+        d.gw = c.gw;
+        d.dns = c.dns;
+        d.server = c.gw;
+        d.lease_secs = 0;
+        d.t1_secs = 0;
+        // 静态配置不续期、不过期：把两个时刻推到"永远不会到"。
+        d.renew_at = u64::MAX;
+        d.expire_at = u64::MAX;
+    }
+    st.links[nic].ip = c.ip;
+    st.links[nic].gw_mac = None;
+    print("netstack: static ipv4 nic=");
+    print_u64(nic as u64);
+    print(" ip=");
+    print_ip4(c.ip);
+    print(" mask=");
+    print_ip4(c.mask);
+    print(" gw=");
+    print_ip4(c.gw);
+    print(" dns=");
+    print_ip4(c.dns);
+    println("");
+    if !ip4_is_zero(c.gw) {
+        arp_learn_gw(st, nic);
+    }
+    1
+}
+
 /// `NETS_OP_PING4`：发 ICMP echo 到 `addr`，有界等待应答。回复 1（收到）/ 0。
 fn sock_ping4(st: &mut Stack, req: &NetSReq, now: u64) -> u64 {
     let dst = unpack_ip4(req.addr);
@@ -3933,6 +4057,72 @@ fn sock_ping6(st: &mut Stack, req: &NetSReq, now: u64) -> u64 {
     0
 }
 
+/// 处理驱动发来的「链路就绪」通知：把对应 USB 链路置 up 并**非阻塞**启动 DHCP。
+///
+/// 启动 DHCP 只发一帧 DISCOVER：OFFER/ACK 由主循环的 RX 路径处理，`dhcp_tick`
+/// 负责重发。绝不能在这里同步等租约 —— 那会把 netstack 卡住几秒，shell 的
+/// `net`/`ping` 跟着一起挂。
+fn net_link_up(st: &mut Stack, from: u64, payload: &[u8], now: u64) {
+    let mut mac = 0u64;
+    let mut b = 0;
+    while b < 6 && b < payload.len() {
+        mac |= (payload[b] as u64) << (8 * b);
+        b += 1;
+    }
+    if mac == 0 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < st.nics {
+        // 同一张网卡再次通知（手机重枚举后 MAC 可能不变）：只要当前**没绑定租约**
+        // 就重新开始 DHCP —— 不依赖"之前必须是 down"，避免丢一次 DOWN 通知就永久卡死。
+        let same = st.links[i].domain == from;
+        if same && (!st.links[i].up || st.links[i].mac != mac || st.dhcp[i].state != DHCP_BOUND) {
+            st.links[i].mac = mac;
+            st.links[i].up = true;
+            st.dhcp[i] = DhcpCfg::new();
+            st.links[i].ip = [0; 4];
+            st.dhcp[i].state = DHCP_SELECTING;
+            st.dhcp[i].renew_at = now + 500;
+            let _ = dhcp_send(st, i, DHCP_DISCOVER);
+            print("netstack: nic");
+            print_u64(i as u64);
+            print(" link up (usb-tether OK), mac=0x");
+            print_hex(mac);
+            println(" (DHCP starting)");
+            return;
+        }
+        i += 1;
+    }
+}
+
+/// 处理驱动发来的「链路断开」通知：把对应链路置 down、清地址与 DHCP 状态。
+///
+/// 必须做这一步：手机切换 USB 模式时会断开重连，若协议栈仍认为链路 up，后续的
+/// UP 通知会被忽略，DHCP 永远不会重新发起（真机症状：`ipv4=0.0.0.0` + `no route`）。
+fn net_link_down(st: &mut Stack, from: u64, payload: &[u8]) {
+    let mut mac = 0u64;
+    let mut b = 0;
+    while b < 6 && b < payload.len() {
+        mac |= (payload[b] as u64) << (8 * b);
+        b += 1;
+    }
+    let mut i = 0usize;
+    while i < st.nics {
+        if st.links[i].domain == from && st.links[i].up && (mac == 0 || st.links[i].mac == mac) {
+            st.links[i].up = false;
+            st.links[i].ip = [0; 4];
+            st.links[i].gw_mac = None;
+            st.dhcp[i] = DhcpCfg::new();
+            print("netstack: nic");
+            print_u64(i as u64);
+            println(" link down (usb-tether unplugged), DHCP state cleared");
+            return;
+        }
+        i += 1;
+    }
+}
+
 fn serve_app(st: &mut Stack, now: u64) {
     loop {
         let mut msg = Message {
@@ -3943,6 +4133,14 @@ fn serve_app(st: &mut Stack, now: u64) {
         };
         if sys_try_recv(&mut msg as *mut Message as *mut u8) == u64::MAX {
             return;
+        }
+        if msg.tag == NET_LINK_UP_TAG {
+            // 驱动主动通知「USB 网络共享链路已就绪」：**单向消息，不回复**。
+            // 启动 DHCP 只发一个 DISCOVER（不阻塞等租约），回包走主循环 RX。
+            net_link_up(st, msg.from, &msg.payload, now);
+        } else if msg.tag == NET_LINK_DOWN_TAG {
+            net_link_down(st, msg.from, &msg.payload);
+            continue;
         }
         if msg.tag != NETS_REQ_TAG {
             let _ = sys_reply(0);
@@ -3980,6 +4178,9 @@ fn serve_app(st: &mut Stack, now: u64) {
             NETS_OP_PING4 => sock_ping4(st, &req, now),
             NETS_OP_PING6 => sock_ping6(st, &req, now),
             NETS_OP_DNS => sock_dns(st, &req, now),
+            NETS_OP_DHCP_RENEW => sock_dhcp_renew(st, &req, now),
+            NETS_OP_SET_IP => sock_set_ip(st, &req, now),
+            NETS_OP_SET_DHCP => sock_set_dhcp(st, &req, now),
             _ => 0,
         };
         let _ = sys_reply(reply);
@@ -4040,9 +4241,11 @@ pub fn run() {
         }
         if mac == 0 {
             if i == 0 {
-                // 第一台网卡缺失 → 协议栈无出口，退出到监督者重启（与旧行为一致）。
-                println("netstack: no NIC (net_srv gave no MAC), idle");
-                idle();
+                // 启动时网卡还没就绪是**正常**的: 真机上手机 USB 共享要等 xHCI 枚举完,
+                // 而且手机可能还在切换 USB 模式。不能在这里 idle 退出 —— 那样后面
+                // 驱动发来的 NET_LINK_UP 通知就没人处理, `net` 永远显示 "no link"。
+                // 保持服务在跑、把这条链路标成 down, 等热插拔通知再把地址配上。
+                println("netstack: nic0 not ready at boot (waiting for hot-plug link-up)");
             }
             i += 1;
             continue;
@@ -4145,6 +4348,9 @@ pub fn run() {
     let mut now = 0u64;
     loop {
         now = now.wrapping_add(10);
+        // 运行期插入的 USB 网络共享由驱动发 `NET_LINK_UP_TAG` 通知（见 `net_link_up`）：
+        // 这里**不再**周期性地同步调用驱动探活 —— 驱动忙于热插拔枚举时，那种调用
+        // 会把 netstack 和 shell 一起阻塞住，Ctrl+C 也中断不了。
         serve_app(st, now);
         let mut nic = 0;
         while nic < st.nics {

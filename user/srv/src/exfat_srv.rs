@@ -1775,6 +1775,23 @@ fn exfat_scan_system_entries() -> bool {
 /// 挂载: 解析引导扇区 + 校验 boot checksum + 读取位图/upcase 表。
 ///
 /// 返回 0 表示成功; 非 0 是失败阶段编号 (供诊断打印定位)。
+/// 没有可用 exFAT 卷时的降级循环。
+///
+/// 服务**保持存活**（退出会被 init 重启，在真机上就是刷屏 + 冲掉 shell 输入），
+/// 对随后所有请求一律回失败；客户端拿到 `u64::MAX`，按"没有可用卷"处理。
+fn exfat_idle_loop() -> ! {
+    let mut msg = Message {
+        from: 0,
+        to: 0,
+        tag: 0,
+        payload: [0; PAYLOAD_LEN],
+    };
+    loop {
+        sys_recv_msg(&mut msg as *mut Message as *mut u8);
+        sys_reply(u64::MAX);
+    }
+}
+
 fn exfat_mount() -> u32 {
     let a = exfat_pg();
     if !exfat_read_sectors(0, 1, a) {
@@ -1895,14 +1912,32 @@ pub fn run() {
         return;
     }
     block_wb_enable(EXFAT_WB_VADDR, EXFAT_WB_PAGES, EXFAT_WB_DESC_VADDR);
-    // 认领卷: 第一个 exFAT 签名的卷; 无分区表的整盘镜像即卷 5 (回退值)。
+    let mut msg = Message {
+        from: 0,
+        to: 0,
+        tag: 0,
+        payload: [0; PAYLOAD_LEN],
+    };
+    // 认领卷: **一直等到出现 exFAT 卷** (热插拔感知)。
     //
-    // ⚠️ 必须用 `vol_claim_wait`: 真机上 U 盘/AHCI 的枚举可能晚于本服务启动。
-    // 之前用 `vol_claim` 立刻查表，查不到就回退卷 5 → 挂载失败 → init 重启几次后
-    // 放弃；表现就是根 FAT32 挂上了、`/usb` 的 exFAT 分区却永远不出现。
-    let vol = match vol_claim_wait(exfat_pg(), 16, VOL_KIND_EXFAT, 10_000) {
-        Some(v) => v,
-        None => EXFAT_VOL_FALLBACK,
+    // 真机上 xHCI 枚举 U 盘可能比本服务启动晚得多 (实测手机 USB 共享还在反复重枚举,
+    // 会进一步拖慢), 固定超时 (10 s / 60 s) 都不保险; 而本服务只是后台等卷, 不影响
+    // init 监督与 shell 启动。等待期间用非阻塞收包应答请求 (一律回失败), 客户端不会
+    // 卡在阻塞调用里; 卷一出现就挂上, 不需要重启系统。
+    //
+    // 绝不回退到"约定的卷 5": 那多半是别的文件系统, 只会打印 mount FAILED stage=2。
+    let mut announced = false;
+    let vol = loop {
+        if let Some(v) = vol_claim_wait(exfat_pg(), 16, VOL_KIND_EXFAT, 200) {
+            break v;
+        }
+        if !announced {
+            println("exfat: waiting for an exFAT volume (hot-plug aware)");
+            announced = true;
+        }
+        if sys_try_recv(&mut msg as *mut Message as *mut u8) != u64::MAX {
+            sys_reply(u64::MAX);
+        }
     };
     unsafe {
         EXFAT_VOL = vol;
@@ -1914,8 +1949,11 @@ pub fn run() {
         print_u64(unsafe { EXFAT_VOL });
         print(" stage=");
         print_u64(stage as u64);
-        println("");
-        return;
+        println("; no volume - staying up (replying errors), not exiting");
+        // 挂载失败**不退出**: 退出会被 init 立刻重启, 真机上「认错卷 / 卷不可读」时就会变成
+        // 每秒一次的无限重启, 把控制台刷满、连带 shell 输入看不见 (实测: 真机 USB 启动,
+        // vol=5 stage=2 反复重启六十多次)。这里保持服务存活, 对后续请求一律回失败。
+        exfat_idle_loop();
     }
     print("exfat-dbg: vol=");
     print_u64(unsafe { EXFAT_VOL });
@@ -1939,12 +1977,6 @@ pub fn run() {
         vfs::EXFAT_DOMAIN,
     );
 
-    let mut msg = Message {
-        from: 0,
-        to: 0,
-        tag: 0,
-        payload: [0; PAYLOAD_LEN],
-    };
     loop {
         sys_recv_msg(&mut msg as *mut Message as *mut u8);
         // 02b-2: 每个请求处理前把上一轮攒下的写落盘 (避免暂存写跨请求滞留太久)。
