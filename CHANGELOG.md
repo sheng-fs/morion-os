@@ -6,6 +6,29 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-11-29
+
+### 修复
+
+- **日志视口卡死 → “命令没输出、输入行消失”**（`kernel/src/video/mod.rs`）：
+  - `handle_scancode` 的 E0 扩展前缀原先只在“非扩展”分支清除。一旦控制器/轮询与 IRQ
+    抢字节丢掉配对的第二字节，`SCANCODE_EXT` 会永久卡住：之后所有按键都被当成扩展键、
+    不再回到底部，用户看到的就是**输入行消失、命令输出全落进看不见的历史**。
+    现在任何非翻页键都会消费前缀并强制 `scroll_to_bottom()`。
+  - 编辑期日志到达时改为**只重画受影响的两行**（被日志覆盖的旧输入行 + 新的输入行），
+    不再整屏重画，消除真机未缓存 MMIO 上日志频繁时的闪屏/“输入框闪烁”。
+- **USB HID 全速端点 `cc=17`**（`xhci_srv.rs`）：新增“FS 指数间隔”重试。
+  Linux 变更记录明确记载 NEC xHCI 对全速端点按 125µs 指数解释 Interval、要求 `≥3`，
+  否则回 `0x11`(17)；真机两台键盘都是全速、`bInterval=1`，正好命中。
+  换算 `field = 3 + ceil(log2(bInterval))`，作为独立重试项。
+
+### 发现
+
+- **1 TB U 盘（976 GB, exFAT）在 USB 层已识别**：
+  `USB1 xhci OK, cap=2048000000 sector=0x-exfat`。它没进卷表的原因是
+  `block_srv` 只接受**第一个** USB 存储后端（先被 thinkplus 占用）。
+  下一步需要“多 USB 存储设备 / 多卷”支持，而不是枚举问题。
+
 ## [Unreleased] — 2026-11-28
 
 **真机修复：IPC 回环刷屏、shell 输入行被日志冲掉、USB 键盘 cc=17、一次性诊断。**

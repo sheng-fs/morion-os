@@ -520,25 +520,30 @@ pub fn handle_scancode(sc: u8) -> bool {
         return false;
     }
     unsafe {
-        // E0 扩展前缀与释放码 (bit7): 只处理扩展键的按下。
+        // E0 扩展前缀：等下一个字节。
         if sc == 0xE0 {
             SCANCODE_EXT = true;
             return false;
         }
+        // 释放码 (bit7)：清掉前缀，不改变视口。
         if sc & 0x80 != 0 {
             SCANCODE_EXT = false;
             return false;
         }
-        if !SCANCODE_EXT {
-            // 普通按键 (打字 / 回车): 自动回到最新输出, 否则用户会对着"冻结"的
-            // 日志屏以为机器死了。键本身照旧交给用户态。
+        // **无论是不是扩展键，这里都把前缀消费掉**。以前的写法只在“非扩展”分支
+        // 才清/回底部，一旦收到孤立的 0xE0（控制器/轮询与 IRQ 抢字节时很容易发生），
+        // `SCANCODE_EXT` 会永久卡住：之后所有按键都被当成扩展键、不再回到底部，
+        // 用户看到的就是「日志视口冻住、命令输出全看不见、输入行消失」。
+        let ext = SCANCODE_EXT;
+        SCANCODE_EXT = false;
+        if !ext {
+            // 普通按键 (打字 / 回车)：自动回到最新输出。
             scroll_to_bottom();
             return false;
         }
-        SCANCODE_EXT = false;
     }
     let page = hist_visible().max(1);
-    match sc {
+    let used = match sc {
         0x48 => {
             scroll_up(1);
             true
@@ -556,7 +561,12 @@ pub fn handle_scancode(sc: u8) -> bool {
             true
         } // PageDown
         _ => false,
+    };
+    // 其它扩展键（Home/End/Delete/方向左右…）：同样视为“用户回来了”，回到底部。
+    if !used {
+        scroll_to_bottom();
     }
+    used
 }
 
 /// 增量刷新: 只在必要时整屏重绘, 其余情况只动"当前输出行"。
@@ -809,6 +819,7 @@ fn print_above_input(s: &str) {
         );
         // 2. **直接丢弃**屏幕上的输入行（不提交）：日志接着从这一行开始写，
         //    原来那行提示符被覆盖，不会在历史里留下副本。
+        let before = HISTORY_COUNT;
         LINE_LEN = 0;
         LINE_CURSOR = 0;
         append_text(s);
@@ -824,10 +835,33 @@ fn print_above_input(s: &str) {
         );
         LINE_LEN = saved_len;
         LINE_CURSOR = saved_cur;
-        // 整屏重绘一次：被日志覆盖的那一行（原来的提示符）必须按新内容重画。
-        // 回看历史时保持视口不动（不回到底部）。
+        // 精准重画：只动「被日志覆盖的旧输入行」和「新的输入行」两处。
+        // 以前直接 `redraw()` 会整屏擦写，真机未缓存 MMIO 上是一整块可见的闪屏；
+        // 日志一频繁，看起来就像输入框在闪/消失。历史已经满一屏时仍需整体上移。
         if SCROLL_OFFSET == 0 {
-            redraw();
+            let visible = hist_visible();
+            if HISTORY_COUNT > visible {
+                redraw();
+            } else {
+                cursor_erase();
+                let mut i = before;
+                while i < HISTORY_COUNT {
+                    let idx = (HISTORY_START + i) % HISTORY_LINES;
+                    let y = MARGIN + i as u32 * LINE_HEIGHT;
+                    if y + LINE_HEIGHT <= FB.height() {
+                        bg_fill_rect(0, y, FB.width(), LINE_HEIGHT);
+                        draw_line(&HISTORY[idx][..HISTORY_LEN[idx]], y);
+                    }
+                    i += 1;
+                }
+                let row = HISTORY_COUNT.min(visible);
+                let y = MARGIN + row as u32 * LINE_HEIGHT;
+                if y + LINE_HEIGHT <= FB.height() {
+                    bg_fill_rect(0, y, FB.width(), LINE_HEIGHT);
+                    draw_line(&LINE[..LINE_LEN], y);
+                    cursor_draw(y, unicode::str_width(&LINE[..LINE_CURSOR]));
+                }
+            }
         }
     }
 }

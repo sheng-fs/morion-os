@@ -70,7 +70,9 @@
 | IPC 未知 tag 回环刷屏（`nvme: unexpected tag=0`） | `[仅QEMU]` | 2026-11-28：block/ahci/xhci/net/netstack/r8169/intel_nic 对未知 tag 一律丢弃不回复；QEMU 回归无该日志 | 真机开机放置 30 分钟以上再敲命令，屏幕/`diag` 中 `nvme: unexpected tag` 应**最多一条**（含 `from=`），不再刷屏 |
 | shell 输入行被异步日志冲掉 / 提示符反复重画（“跳舞”） | `[仅QEMU]` | 2026-11-28：内核终端改为「日志覆盖当前提示符行、输入行整体下移重画」，**不再把提示符提交进历史**；提示符/口令提示之前先进入行编辑态 | 真机在提示符处停留数分钟（驱动持续打日志）：提示符始终只有底部一行，不重复、不被冲掉；回车不会一次性冒出积压日志 |
 | USB HID `Configure Endpoint cc=17` | `[未测]` | 2026-11-28：补 Average TRB Length=1024、Max ESIT Payload、SuperSpeed Max Burst；再加“填满中间 DCI”“两种 SET_CONFIGURATION 顺序”重试与失败上下文 dump | 真机插键盘后应出现 `xhci: USB HID keyboard ready (... spd= mps= burst= ...)`；若仍失败，日志里 `cc=17 ... fill=1` 与 `xhci: ctx ctrl=... slot0=... ep0=...` 是继续定位的关键 |
-| 命令输出不可见 / 提示符“冻住” | `[未测]` | 2026-11-28：shell 输出若视口在历史中会自动回底部；`readline` 新增 Ctrl+L 清屏重画 | 真机出现“只剩一个提示符、命令无输出”时按 **Ctrl+L**，应立即清屏并重画提示符；随后 `report` 生成 `/diag.log`，若文件里有命令输出则说明是显示层问题 |
+| 命令输出不可见 / 提示符“冻住” | `[仅QEMU]` | 2026-11-29：`handle_scancode` 任何非翻页键都清 E0 前缀并强制回底部；编辑期日志只重画两行，避免整屏闪烁 | 长输出后按 ↑/PageUp 再按任意普通键：应立即回到底部并显示提示符+已输入内容；`diag`/`mount`/`drives` 输出不再“消失” |
+| USB HID 全速端点 `cc=17`（FS 指数间隔） | `[仅QEMU]`（HS 通过） | 2026-11-29：全速设备按 `3+ceil(log2(bInterval))` 试 Interval（NEC 0x11 quirk） | 真机插键盘后出现 `xhci: kbd Configure Endpoint OK with FS exponent interval=3 (NEC/AMD quirk)`，随后 `kbdtest` 能看到按键 |
+| 多 USB 存储设备（1 TB + 启动盘同时） | `[未实现]` | 1 TB 已在 USB 层识别（`cap=2048000000 sector=0x-exfat`），但 block_srv 只挂第一个 USB 后端 | 计划：`StorageDev[]` 多槽 + 卷→设备映射，`drives` 应同时列出两块盘 |
 | `diag` 一次性诊断 | `[仅QEMU]` | 2026-11-28 新增；共用日志快照，分段过滤 | 真机一条 `diag` 能覆盖版本/卷表/网络/PCI 与 xhci/kbd/hub/usb/nvme/block/mount/net 日志，便于拍照 |
 | `kbdtest [秒数]` 原始按键回显 | `[仅QEMU]` | 2026-11-28 新增；轮询内核按键队列 | 真机运行 `kbdtest 30` 后按内外键盘的键，应打印 `key=0x.. dec=..`；无任何字节说明键没进内核队列 |
 | `dmesg -t [N]` 只看最后 N 行 | `[仅QEMU]` | 2026-11-28 新增；两遍扫描 + 行起点环形缓冲 | 真机 `dmesg -t 40` 只打印最近 40 行，末尾有 `dmesg: tail 40 lines (...)` |

@@ -2485,25 +2485,57 @@ fn log_product_string(hc: &mut Xhci, s: &mut Slot, idx: u8) {
 ///   注意 DWORD2/DWORD3 是 **64 位 Dequeue Pointer**，这两个字段在 DWORD4（偏移 16）。
 /// - **Max Burst Size**（DWORD1 bits 15:8）在 SuperSpeed 上必须取端点伴随描述符的
 ///   `bMaxBurst`（USB2 设备恒为 0）。
-fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8, burst: u8) -> bool {
+/// - **Interval**（DWORD0 bits 23:16）：全速/低速设备的取值存在历史分歧。USB 2.0 说
+///   单位是「帧(1ms)」，而部分 xHCI（NEC/AMD）按 **125µs 指数**解释并要求 `≥ 3`；
+///   不满足时 Configure Endpoint 直接返回 **`0x11`(17)** —— Linux 变更记录里明确记载了
+///   NEC 的这个行为。真机上两台外接键盘都是全速、`bInterval=1`，正好命中，故增加
+///   “FS 指数间隔”重试。
+fn configure_hid(
+    hc: &mut Xhci,
+    s: &mut Slot,
+    dci: u32,
+    mps: u16,
+    interval: u8,
+    burst: u8,
+    speed: u8,
+) -> bool {
     // 传输入口用 `s.bulkin_dci` 敲门铃/匹配事件；不记下来就会敲到 DCI 0。
     s.bulkin_dci = dci;
     s.bulkin_mps = mps;
     let esit = ((burst as u32 + 1).saturating_mul(mps as u32)).min(0xFFFF);
+    // 全速/低速：把 bInterval（帧）换算成 125µs 指数，且最小值 3（=1 帧）。
+    let iv_alt = if speed <= 2 {
+        fs_interval_field(interval)
+    } else {
+        interval
+    };
     // 多策略重试：不同 xHCI 实现（尤其 AMD USB4 路由器）对输入上下文的严格程度不同。
     //   1) 标准做法：只加目标端点，用 bulkin 环；
     //   2) 换 bulkout 环（排除偶发的旧环残留 / 环地址冲突）；
-    //   3) **填满中间 DCI**：真机上 Context Entries=3 但 DCI 2 全 0 的输入上下文会被
-    //      判 cc=17；把 2..dci-1 也填成合法端点上下文再试。
-    let tries = [
-        (false, s.bulkin.pa),
-        (false, s.bulkout.pa),
-        (true, s.bulkin.pa),
+    //   3) **填满中间 DCI**：Context Entries=3 但 DCI 2 全 0 的输入上下文会被判 cc=17；
+    //   4) **FS 指数间隔**：全速端点 Interval 从 bInterval 改成 `3 + log2(bInterval)`；
+    //   5) 4 与 3 组合。
+
+    let mut tries = [
+        (false, s.bulkin.pa, interval),
+        (false, s.bulkout.pa, interval),
+        (true, s.bulkin.pa, interval),
+        (false, s.bulkin.pa, iv_alt),
+        (true, s.bulkin.pa, iv_alt),
     ];
-    for (fill, ring) in tries {
-        match configure_hid_once(hc, s, dci, mps, interval, burst, esit, ring, fill) {
+    // 若 iv_alt 与 interval 相同（HS/SS 或 bInterval 已经是指数形式），去掉重复项。
+    if iv_alt == interval {
+        tries[3] = (false, s.bulkout.pa, interval); // 仍换一条环，别浪费一次机会
+        tries[4] = (true, s.bulkout.pa, interval);
+    }
+    for (fill, ring, iv) in tries {
+        match configure_hid_once(hc, s, dci, mps, iv, burst, esit, ring, fill) {
             Some(cc) if cc == CC_SUCCESS => {
-                if fill {
+                if iv != interval {
+                    print("xhci: kbd Configure Endpoint OK with FS exponent interval=");
+                    print_u64(iv as u64);
+                    println(" (NEC/AMD quirk)");
+                } else if fill {
                     println("xhci: kbd Configure Endpoint OK with filled intermediate contexts");
                 } else if ring == s.bulkout.pa {
                     println("xhci: kbd endpoint ring retried with bulkout ring - OK");
@@ -2522,7 +2554,7 @@ fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8, 
                 print(" esit=");
                 print_u64(esit as u64);
                 print(" interval=");
-                print_u64(interval as u64);
+                print_u64(iv as u64);
                 print(" slot=");
                 print_u64(s.slot as u64);
                 print(" fill=");
@@ -2540,6 +2572,20 @@ fn configure_hid(hc: &mut Xhci, s: &mut Slot, dci: u32, mps: u16, interval: u8, 
     // 全部失败：把实际提交的输入上下文原样打出来，下一次真机日志可直接定位哪一项非法。
     dump_input_ctx(hc, s, dci);
     false
+}
+
+/// 把全速/低速中断端点的 bInterval（帧, 1..255）换算成 xHCI 的 125µs 指数形式。
+///
+/// 部分控制器（NEC/AMD）对全速端点按指数解释并要求 `>= 3`（=1 帧），否则
+/// Configure Endpoint 回 `0x11`(17)。`field = 3 + ceil(log2(bInterval))`。
+fn fs_interval_field(interval: u8) -> u8 {
+    let mut v = u32::from(interval.max(1));
+    let mut n = 0u8;
+    while v > 1 {
+        v = (v + 1) / 2;
+        n += 1;
+    }
+    3u8.saturating_add(n)
 }
 
 /// 按 `fill` 装配输入上下文并提交一次 Configure Endpoint；返回完成码。
@@ -4587,9 +4633,9 @@ fn config_keyboard(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opt
     let cfg_first = hc.control(s, 0x00, 9, d.iface.config_value as u16, 0, 0, false, 0);
     let mut ready = false;
     if cfg_first {
-        ready = configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst);
+        ready = configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst, d.speed as u8);
     }
-    if !ready && configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst) {
+    if !ready && configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst, d.speed as u8) {
         if hc.control(s, 0x00, 9, d.iface.config_value as u16, 0, 0, false, 0) {
             println("xhci: kbd configured endpoints BEFORE SET_CONFIGURATION - OK");
             ready = true;
