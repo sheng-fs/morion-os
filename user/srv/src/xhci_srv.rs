@@ -2497,7 +2497,7 @@ fn configure_hid(
     mps: u16,
     interval: u8,
     burst: u8,
-    speed: u8,
+    speed: u32,
 ) -> bool {
     // 传输入口用 `s.bulkin_dci` 敲门铃/匹配事件；不记下来就会敲到 DCI 0。
     s.bulkin_dci = dci;
@@ -4633,9 +4633,9 @@ fn config_keyboard(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opt
     let cfg_first = hc.control(s, 0x00, 9, d.iface.config_value as u16, 0, 0, false, 0);
     let mut ready = false;
     if cfg_first {
-        ready = configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst, d.speed as u8);
+        ready = configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst, d.speed);
     }
-    if !ready && configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst, d.speed as u8) {
+    if !ready && configure_hid(hc, s, dci, mps, interval, d.iface.hid_burst, d.speed) {
         if hc.control(s, 0x00, 9, d.iface.config_value as u16, 0, 0, false, 0) {
             println("xhci: kbd configured endpoints BEFORE SET_CONFIGURATION - OK");
             ready = true;
