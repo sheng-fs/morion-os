@@ -907,6 +907,12 @@ pub fn print(s: &str) {
     serial_write(s);
     // Phase 0 / P0.1: 同时进**环形日志缓冲**, 供真机 (无串口) 经 shell `dmesg` 取出。
     // 放在「显示已被接管」的提前返回**之前** —— 接管后仍要留住日志。
+    //
+    // 编辑期别的域的日志会覆盖屏幕上的输入行（随后重画），但 klog 里用户那半截命令
+    // 还没有换行；先补一个，否则 `dmesg`/`diag` 里会粘成 `[morion@…]$ xhci: …`。
+    if editing_by_other() && unsafe { LINE_LEN } > 0 {
+        crate::klog::capture_bytes(b"\n");
+    }
     crate::klog::capture_bytes(s.as_bytes());
 
     // 显示已被用户态接管: 不再碰帧缓冲, 输出到此为止 (串口已写)。
