@@ -245,6 +245,19 @@ pub extern "C" fn kernel_main() -> ! {
     // 注意放在限制之后: `lspci` 看到的应当就是驱动层实际能用的设备集。
     arch::pci::publish(&pci_devices);
 
+    // 启动分区识别 (引导分区只读策略): 引导器把"自己所在分区"的区间交过来, 块服务据此
+    // 把该卷标成只读 —— 运行中的系统不写自己的启动分区 (真机上就是 ESP)。
+    match crate::bootinfo::get().boot_part() {
+        Some((lba, sectors)) => {
+            video::print("[OK] boot partition: lba=");
+            video::print_u64(lba);
+            video::print(" sectors=");
+            video::print_u64(sectors);
+            video::println(" (read-only)");
+        }
+        None => video::println("[OK] boot partition not identified (no read-only volume)"),
+    }
+
     // ============================================================
     //  阶段 4.6: ACPI / IOMMU (DMAR) 探测 —— E1a
     // ============================================================

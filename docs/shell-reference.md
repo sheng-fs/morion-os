@@ -81,7 +81,8 @@ shell: type 'help' for commands
 | `part.reload` | `part.reload` | 重读分区表（重建并打印卷表） |
 | `mount` | `mount [vol\|C:] [path]` | 不带参数时列出挂载表与卷表；带卷号/盘符时手动挂载（默认 `/usb<vol>`，也可指定路径）。盘符只是会话别名 |
 | `umount` | `umount <path\|C:>` | 卸载指定挂载点；按盘符卸载时同时清掉该盘符的会话映射 |
-| `drives` | `drives` | 列出卷表与盘符别名（`C:` = vol 0、`D:` = vol 1 …），并显示每个卷的默认挂载点 |
+| `drives` | `drives` | 列出卷表与盘符别名（`C:` = vol 0、`D:` = vol 1 …），并显示每个卷的默认挂载点。启动分区标 `[boot]`、只读卷标 `[ro]` |
+| `boot` | `boot` | 显示引导器所在分区（启动分区）的 `lba/sectors` 与对应卷号；该卷由块服务强制只读 |
 | `dhcp` | `dhcp [nic]` | 对指定网卡发起 DHCP 续租（省略 `nic` 时用默认网卡），等待约 2 s 后打印最终租约 |
 | `ip` | `ip dhcp <nic>` \| `ip <nic> <addr>/<prefix> [gw A] [dns B]` | 切回 DHCP，或配置静态 IPv4 地址/网关/DNS |
 | `clear` | `clear` | 清屏并复位历史/光标/回滚状态 |

@@ -8,7 +8,7 @@
 - 本文件区分「QEMU 通过」「真机通过」「未测」「阻塞」「未实现」五种状态。
 - 每次刷盘做完真机测试后，回来更新对应行（日期、镜像版本、结果），不要只在聊天里说。
 
-最后更新：2026-11-28
+最后更新：2026-11-30
 
 ## 0. 状态口径
 
@@ -53,6 +53,7 @@
 
 | 项 | 状态 | 已有证据 | 真机判据 |
 | --- | --- | --- | --- |
+| 引导分区识别 + 启动分区只读 | `[仅QEMU]`（ISO 启动无 HardDrive 节点，只验证了"不标记"路径） | `make check` / `clippy` / 内核 75 项单测 / fs-regress 全绿；QEMU 启动日志出现 `boot partition not identified`，卷表无 `[boot]` | 真机（USB 启动）日志出现 `[boot] boot partition = lba N + M sectors` 与内核 `[OK] boot partition: lba=N sectors=M (read-only)`；`boot` 命令列出同一区间；`drives` 里启动分区带 `[boot] [ro]`；`report` 改写到同一 U 盘的可写卷（不是启动分区）；对启动分区写文件应打印 `block: write to read-only volume ... refused` |
 | exFAT 卷自动挂载（真机曾 `mount FAILED vol=5 stage=2`） | `[未测]`（修复后） | 历史上 2026-11-08 真机通过；11 月下旬真机回归失败，11-23 改为热插拔等待 + 不回退卷 5 | `exfat: mounted vol=N`；`mount` 卷表出现该卷；`ls /usbN` 能列目录；**不出现**重启循环 |
 | 挂载失败不再无限重启 | `[未测]` | init 新增累计重启预算 `MAX_TOTAL_FAILS=20`，QEMU 正常路径通过 | 故意不给 exFAT 卷，观察 60 s 内 `init: giving up ...` 最多一次，shell 仍可输入 |
 | 手动挂载 `mount` / `umount` | `[仅QEMU]` | QEMU sendkey：`mount` 列卷、`mount 5 /data`、`ls /data`、`umount /data` 通过 | 真机插 exFAT U 盘后执行同样四条；`/data` 卸载后 `ls` 报错且不破坏原挂载 |

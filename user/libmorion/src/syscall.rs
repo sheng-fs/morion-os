@@ -75,6 +75,11 @@ pub const SYS_DOMAIN_ALIVE: u64 = 42;
 pub const SYS_MARK_ABSENT: u64 = 77;
 /// 查询某域是否自报过「硬件不存在」：`rdi = 域 id` → 1/0。
 pub const SYS_DOMAIN_ABSENT: u64 = 78;
+/// 读取**启动分区**区间（引导分区只读策略）: `(用户缓冲)` → 1/0。
+///
+/// 写回 4 个 u64：`[part_lba, part_sectors, valid, 0]`。`valid == 0` 表示引导器没给出
+/// 分区信息（光盘/软盘等），块服务据此不做只读标记。见 [`sys_boot_partition`]。
+pub const SYS_BOOT_INFO: u64 = 79;
 /// 用**引导模块内存镜像**在指定域原地重启 (E3c 后续): `(域 id)` → 域 id / `u64::MAX`。
 ///
 /// 镜像不走用户态: 内核按域号去引导模块表里取自己那一份 (见内核 `bootinfo::ServiceModule`),
@@ -440,6 +445,19 @@ pub fn sys_principal_of(domain: u64) -> Option<[u64; 4]> {
 /// `which` 取 [`SYS_UNAME`] 的选择值; 版本常量由内核 `version.rs` **单一维护**。
 pub fn sys_uname(buf: &mut [u8], which: u64) -> u64 {
     unsafe { syscall(SYS_UNAME, buf.as_ptr() as u64, buf.len() as u64, which) }
+}
+
+/// 读**启动分区**区间（引导器所在分区, 512 B 扇区）。
+///
+/// 返回 `Some((start_lba, sectors))`；`None` = 引导器没给出分区信息（光盘/软盘等）。
+/// 块服务用它在卷表里给这个卷打 BOOT/只读标记。
+pub fn sys_boot_partition() -> Option<(u64, u64)> {
+    let mut out = [0u64; 4];
+    let r = unsafe { syscall(SYS_BOOT_INFO, out.as_mut_ptr() as u64, 0, 0) };
+    if r != 1 || out[2] == 0 || out[1] == 0 {
+        return None;
+    }
+    Some((out[0], out[1]))
 }
 
 /// 加载可执行文件 (ELF64 `ET_EXEC`) 并启动, 返回**新域 id** (失败 `u64::MAX`)。

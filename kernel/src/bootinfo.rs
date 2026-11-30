@@ -41,15 +41,21 @@ pub struct BootInfo {
     pub boot_disk_valid: u32,
     pub boot_disk_dev: u32,
     pub boot_disk_func: u32,
+    /// **启动分区**的起点与长度 (512 B 扇区)。0 = 引导器没给出 (光盘/软盘等非分区介质)。
+    ///
+    /// 块服务据此把落在该区间上的卷标成"引导分区"并强制只读 —— 真机上运行中的系统
+    /// 绝不写自己启动分区 (ESP)。
+    pub boot_part_lba: u64,
+    pub boot_part_sectors: u64,
 }
 
 impl BootInfo {
     /// **ACPI RSDP** 的物理地址（E1a）。
     ///
-    /// 引导器版本低于 [`BOOT_VERSION`] 时返回 0（那个版本还没有这个字段，按新布局读旧内存
+    /// 引导器版本低于 4 时返回 0（那个版本还没有这个字段，按新布局读旧内存
     /// 会读到 `svc_entry_size` 之后的垃圾）—— 调用方据此打"无 DMAR"并优雅降级。
     pub fn rsdp_addr(&self) -> u64 {
-        if self.version >= BOOT_VERSION {
+        if self.version >= 4 {
             self.rsdp_addr
         } else {
             0
@@ -60,8 +66,19 @@ impl BootInfo {
     ///
     /// 旧引导器（`version < 5`）没有这三个字段，一律按"未识别"处理。
     pub fn boot_disk(&self) -> Option<(u8, u8)> {
-        if self.version >= BOOT_VERSION && self.boot_disk_valid != 0 {
+        if self.version >= 5 && self.boot_disk_valid != 0 {
             Some((self.boot_disk_dev as u8, self.boot_disk_func as u8))
+        } else {
+            None
+        }
+    }
+
+    /// **启动分区** `(start_lba, sectors)`；`None` = 引导器没给出（非分区介质 / 旧引导器）。
+    ///
+    /// 这是"引导分区只读"的唯一依据：块服务只把与这个区间完全吻合的卷标成只读。
+    pub fn boot_part(&self) -> Option<(u64, u64)> {
+        if self.version >= 6 && self.boot_part_sectors != 0 {
+            Some((self.boot_part_lba, self.boot_part_sectors))
         } else {
             None
         }
@@ -93,6 +110,26 @@ impl BootInfo {
     }
 }
 
+/// `SYS_BOOT_INFO` 的处理入口：`a1` = 用户缓冲（4 × u64）。
+///
+/// 写回 `[part_lba, part_sectors, valid, 0]`，成功返回 1；缓冲非法返回 0。
+/// 块服务据此把启动分区标成只读（见 `block_srv` 的 `vol_push`）。
+pub fn handle(a1: u64) -> u64 {
+    let (lba, sectors) = get().boot_part().unwrap_or((0, 0));
+    let out = [lba, sectors, u64::from(sectors != 0), 0u64];
+    let bytes = core::mem::size_of_val(&out) as u64;
+    if a1 == 0
+        || !crate::memory::paging::is_user_address(a1)
+        || !crate::memory::paging::is_user_address(a1 + bytes - 1)
+    {
+        return 0;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(out.as_ptr(), a1 as *mut u64, 4);
+    }
+    1
+}
+
 /// Boot Info 所在的物理地址
 pub const BOOT_INFO_ADDR: usize = 0x7000;
 
@@ -103,8 +140,8 @@ pub const BOOT_MAGIC: u32 = 0x4D4F5249;
 ///
 /// 布局一变就 +1：内核与引导器是**两个独立编译**的产物，版本不一致时对新增字段按"不可用"
 /// 处理（见 [`BootInfo::rsdp_addr`]），而不是按新布局去读旧内存。历史：3 = 加服务模块表，
-/// 4 = 加 RSDP，5 = 加启动盘 PCI 位置。
-pub const BOOT_VERSION: u32 = 5;
+/// 4 = 加 RSDP，5 = 加启动盘 PCI 位置，6 = 加启动分区区间。
+pub const BOOT_VERSION: u32 = 6;
 
 /// UEFI 内存描述符 (EFI_MEMORY_DESCRIPTOR, 40 字节)
 ///

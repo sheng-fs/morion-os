@@ -940,7 +940,7 @@ static KERNEL_ELF: &[u8] = include_bytes!("../loader/morion-kernel.elf");
 #[repr(C)]
 struct BootInfo {
     magic: u32,   // 0x4D4F5249 = "MORI"
-    version: u32, // 5
+    version: u32, // 6
     fb_addr: u64, // 帧缓冲物理地址
     fb_width: u32,
     fb_height: u32,
@@ -960,13 +960,21 @@ struct BootInfo {
     boot_disk_valid: u32, // 0 = 没识别出来 (不限制)
     boot_disk_dev: u32,
     boot_disk_func: u32,
+    // --- 启动分区 (真机安全): 引导器所在分区的起点/长度 (512 B 扇区) ---
+    // 0 = 设备路径里没有 HardDrive 节点 (光盘 / 软盘等), 内核据此不做只读标记。
+    boot_part_lba: u64,
+    boot_part_sectors: u64,
 }
 
-/// 启动卷所在 PCI 控制器的位置 (Device Path 只带 device/function; bus 由根桥决定)。
+/// 启动卷所在 PCI 控制器 + 启动分区的位置 (Device Path 只带 device/function; bus 由根桥决定)。
 #[derive(Clone, Copy)]
 struct BootDiskPci {
     dev: u8,
     func: u8,
+    /// 启动分区起点 (512 B 扇区); 0 = 无 HardDrive 节点 (非分区介质)。
+    part_lba: u64,
+    /// 启动分区长度 (512 B 扇区); 0 = 未知。
+    part_sectors: u64,
 }
 
 /// 从句柄的 Device Path 里取 PCI 节点 (`Hardware/Pci`) 的 device/function。
@@ -991,21 +999,39 @@ fn boot_disk_pci(bt: &BootServices, handle: uefi::Handle) -> Option<BootDiskPci>
             return None;
         }
     };
+    // 一条设备路径里既有 PCI 控制器节点，也有分区节点 (Media/HardDrive)。前者定位
+    // "启动盘挂在哪台控制器上"，后者给出**启动分区**的起点/长度 —— 后者是内核把该分区
+    // 标成只读的依据。两者分开扫描：PCI 取第一个（与旧行为一致），分区取最后一个。
+    let mut pci: Option<(u8, u8)> = None;
+    let mut part_lba = 0u64;
+    let mut part_sectors = 0u64;
     for node in path.node_iter() {
         if node.device_type() == DeviceType::HARDWARE
             && node.sub_type() == DeviceSubType::HARDWARE_PCI
         {
             // Pci 节点负载: function(u8), device(u8)。
             let data = node.data();
-            if data.len() >= 2 {
-                return Some(BootDiskPci {
-                    dev: data[1],
-                    func: data[0],
-                });
+            if data.len() >= 2 && pci.is_none() {
+                pci = Some((data[1], data[0]));
+            }
+        }
+        if node.device_type() == DeviceType::MEDIA
+            && node.sub_type() == DeviceSubType::MEDIA_HARD_DRIVE
+        {
+            // HardDrive 节点负载: partition_number(u32) + start(u64) + size(u64) + ...
+            let data = node.data();
+            if data.len() >= 20 {
+                part_lba = u64::from_le_bytes(data[4..12].try_into().unwrap());
+                part_sectors = u64::from_le_bytes(data[12..20].try_into().unwrap());
             }
         }
     }
-    None
+    pci.map(|(dev, func)| BootDiskPci {
+        dev,
+        func,
+        part_lba,
+        part_sectors,
+    })
 }
 
 // ============================================================
@@ -1238,6 +1264,15 @@ fn load_service_modules(bt: &BootServices, fb: &mut Fb) -> (u64, u64, Option<Boo
             serial_write(":");
             serial_write_u64(d.func as u64);
             serial_write(" (only this disk's block controllers are exposed)\n");
+            serial_write("[boot] boot partition = lba ");
+            serial_write_u64(d.part_lba);
+            serial_write(" + ");
+            serial_write_u64(d.part_sectors);
+            serial_write(" sectors");
+            if d.part_sectors == 0 {
+                serial_write(" (no HardDrive node; read-only marking disabled)");
+            }
+            serial_write("\n");
         }
         None => serial_write("[boot] boot disk not identified (unrestricted)\n"),
     }
@@ -1323,7 +1358,7 @@ fn boot_kernel(st: SystemTable<Boot>, fb: &mut Fb) -> ! {
     // 设置 Boot Info 到 0x7000
     let boot_info = BootInfo {
         magic: 0x4D4F5249, // "MORI"
-        version: 5,
+        version: 6,
         fb_addr: fb.base as u64,
         fb_width: fb.w,
         fb_height: fb.h,
@@ -1339,6 +1374,8 @@ fn boot_kernel(st: SystemTable<Boot>, fb: &mut Fb) -> ! {
         boot_disk_valid: boot_disk.is_some() as u32,
         boot_disk_dev: boot_disk.map_or(0, |d| d.dev as u32),
         boot_disk_func: boot_disk.map_or(0, |d| d.func as u32),
+        boot_part_lba: boot_disk.map_or(0, |d| d.part_lba),
+        boot_part_sectors: boot_disk.map_or(0, |d| d.part_sectors),
     };
     unsafe {
         let ptr = 0x7000 as *mut BootInfo;

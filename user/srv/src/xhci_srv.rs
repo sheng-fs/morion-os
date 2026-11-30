@@ -2582,7 +2582,7 @@ fn fs_interval_field(interval: u8) -> u8 {
     let mut v = u32::from(interval.max(1));
     let mut n = 0u8;
     while v > 1 {
-        v = (v + 1) / 2;
+        v = v.div_ceil(2);
         n += 1;
     }
     3u8.saturating_add(n)

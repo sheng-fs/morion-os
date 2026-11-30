@@ -966,7 +966,25 @@ pub struct VolumeDesc {
     pub start_lba: u32,
     pub sectors: u32,
     pub kind: u32,
+    /// 标志位 (见 [`VOL_FLAG_BOOT`] / [`VOL_FLAG_READ_ONLY`])。
     pub _pad: u32,
+}
+
+/// 卷标志: 该卷是**启动分区**（引导器所在分区）。
+pub const VOL_FLAG_BOOT: u32 = 1 << 0;
+/// 卷标志: 该卷**只读**（目前只有启动分区会被标成只读）。
+pub const VOL_FLAG_READ_ONLY: u32 = 1 << 1;
+
+impl VolumeDesc {
+    /// 该卷是否是启动分区。
+    pub fn boot(&self) -> bool {
+        self._pad & VOL_FLAG_BOOT != 0
+    }
+
+    /// 该卷是否只读（块服务会拒绝写请求）。
+    pub fn read_only(&self) -> bool {
+        self._pad & VOL_FLAG_READ_ONLY != 0
+    }
 }
 
 /// 查询卷表到调用方共享页 `buf`, 返回卷数 (失败 0)。

@@ -592,6 +592,7 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             println(
                 "  drives         same volume table with drive letters (C: = vol 0, D: = vol 1, …)",
             );
+            println("  boot           show the boot partition (identified as read-only)");
             println("  umount <path>  unmount a path mounted with `mount`");
             println("  ping <ip|host> ICMP echo over IPv4 (IPv6 literal delegates to ping6)");
             println("  ping6 <ip|host>  ICMPv6 echo over IPv6");
@@ -691,6 +692,7 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
         "ip" => shell_ip(arg),
         "mount" => shell_mount(arg),
         "drives" => shell_mount(""),
+        "boot" => shell_boot_info(),
         "umount" => shell_umount(arg),
         "ping" => shell_ping(arg),
         "ping6" => shell_ping6(arg),
@@ -713,7 +715,7 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             match report_target() {
                 Some(p) => shell_dmesg(st, p),
                 None => println(
-                    "report: no MorionOS USB volume found; refusing to write to / (that is the Windows EFI partition). Use `dmesg -a <path>`.",
+                    "report: no writable MorionOS USB volume found (the boot partition is read-only); refusing to write to / (that is the Windows EFI partition). Use `dmesg -a <path>`.",
                 ),
             }
         }
@@ -1237,6 +1239,49 @@ fn drive_alias(s: &str) -> Option<&'static str> {
     Some(unsafe { core::str::from_utf8_unchecked(&buf[..n]) })
 }
 
+/// `boot` — 显示引导器所在分区（启动分区）及其只读标记。
+///
+/// 区间来自引导器 → 内核 BootInfo → `SYS_BOOT_INFO`；卷表里与之一致的卷会被块服务
+/// 标成 BOOT/只读。光盘/软盘启动没有分区节点，故显示 "not identified"（不做只读）。
+fn shell_boot_info() {
+    let part = morion::syscall::sys_boot_partition();
+    match part {
+        Some((lba, sectors)) => {
+            print("boot partition: lba=");
+            print_u64(lba);
+            print(" sectors=");
+            print_u64(sectors);
+            println("  (read-only)");
+        }
+        None => {
+            println("boot partition: not identified (bootloader gave no partition info)");
+            return;
+        }
+    }
+    let n = block_list_volumes(morion::vfs::SHELL_RESULT_BUF as *mut u8, VOL_MAX as u32);
+    if n == 0 || n == u64::MAX {
+        return;
+    }
+    let mut i = 0usize;
+    while i < n as usize {
+        let d = vol_desc(morion::vfs::SHELL_RESULT_BUF as *const u8, i);
+        if d.boot() {
+            print("  volume ");
+            print_u64(d.id as u64);
+            print(" (");
+            print(vol_kind_name(d.kind));
+            print(", ");
+            print_u64(d.sectors as u64);
+            print(" sectors)  [boot]");
+            if d.read_only() {
+                print(" [ro]");
+            }
+            println("");
+        }
+        i += 1;
+    }
+}
+
 fn shell_mount(arg: &str) {
     if arg.is_empty() {
         let _ = morion::vfs::mount_dump();
@@ -1260,6 +1305,12 @@ fn shell_mount(arg: &str) {
             print_u64(d.sectors as u64);
             print(" sectors  -> /usb");
             print_u64(d.id as u64);
+            if d.boot() {
+                print("  [boot]");
+            }
+            if d.read_only() {
+                print("  [ro]");
+            }
             println("");
             i += 1;
         }
@@ -1646,7 +1697,8 @@ fn report_target() -> Option<&'static str> {
     while i < n as usize {
         let d = vol_desc(morion::vfs::SHELL_RESULT_BUF as *const u8, i);
         // nsid == 0 是 USB/AHCI 后端（NVMe 命名空间的 nsid >= 1）。
-        if d.nsid == 0 {
+        // 只读卷（启动分区）绝不能作为日志落点 —— 写进去会被块服务拒绝。
+        if d.nsid == 0 && !d.read_only() {
             if d.kind == VOL_KIND_FAT && best_fat.is_none_or(|b| d.sectors < b.sectors) {
                 best_fat = Some(d);
             }

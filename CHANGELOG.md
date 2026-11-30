@@ -6,6 +6,18 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-11-30
+
+### 新增
+
+- **引导分区识别 + 启动分区只读**：引导器从启动卷的 UEFI Device Path 里取出
+  `Media/HardDrive` 节点（`partition_start/size`），经 `BootInfo v6` 交给内核；
+  内核新增 `SYS_BOOT_INFO(79)`，块服务开机读一次，把卷表里**与启动分区完全吻合**的
+  卷标成 `[boot] [ro]`。写路径（NVMe / AHCI / USB、单笔与批写）在块服务层统一拒绝，
+  分区表建/删/清也在启动盘上拒绝；读操作不受影响。其余 USB 卷保持正常可写。
+- shell 新增 `boot` 命令显示启动分区区间；`mount` / `drives` 卷表追加 `[boot] [ro]`
+  标记。`report` 跳过只读卷，不再尝试把日志写进启动分区。
+
 ## [Unreleased] — 2026-11-29
 
 ### 修复

@@ -1552,6 +1552,13 @@ fn nvme_main() {
                     }
                 };
                 let is_read = opcode_low == BLOCK_OP_READ;
+                // 启动分区只读: 写请求一律拒绝 (读照常)。这条门禁放在**所有后端之前**,
+                // NVMe / AHCI / USB 都绕不过去。
+                if !is_read && vol.read_only {
+                    vol_warn_read_only(dev);
+                    sys_reply(0);
+                    continue;
+                }
                 // AHCI / USB 后端卷: I/O 一律经 IPC 转发给对应驱动 (不走本域 NVMe 通路, 也不走缓存)。
                 // 卷偏移 (`start_lba`) 同样要合并 —— U 盘的 FAT 在分区里 (ESP 从 LBA 2048 起),
                 // 漏加就会读到分区之前的扇区, BPB 直接解析失败。
@@ -1645,6 +1652,11 @@ fn nvme_main() {
                     }
                 };
                 let is_read = opcode_low == BLOCK_OP_BATCH_READ;
+                if !is_read && vol.read_only {
+                    vol_warn_read_only(dev);
+                    sys_reply(0);
+                    continue;
+                }
                 if vol.backend != BACKEND_NVME {
                     sys_reply(0);
                     continue;
@@ -1711,6 +1723,18 @@ fn nvme_main() {
                     phase: &mut io_phase[qi],
                 };
                 let nsid = preq.nsid as u32;
+                // 启动分区所在盘: 拒绝改分区表 (建/删/清)。只读的 reload / 裸读照常。
+                if matches!(
+                    opcode_low,
+                    BLOCK_OP_PART_CREATE | BLOCK_OP_PART_DELETE | BLOCK_OP_PART_WIPE
+                ) && vol_nsid_has_boot(nsid)
+                {
+                    print("block: partition-table write on boot disk nsid=");
+                    print_u64(nsid as u64);
+                    println(" refused");
+                    sys_reply(u64::MAX);
+                    continue;
+                }
                 let r = match opcode_low {
                     BLOCK_OP_PART_CREATE => nvme_part_create(
                         &mut io,
@@ -2025,6 +2049,10 @@ struct Volume {
     /// I/O 后端: 读/写经哪条驱动下发 (见 `BACKEND_*`)。NVMe/IDE 走本域自己的通路,
     /// AHCI 走 `ahci_rw` (IPC 转发给 ahci_srv), USB 走 `xhci_rw` (IPC 转发给 xhci_srv)。
     backend: u8,
+    /// 启动分区 (引导器所在分区): 写路径一律拒绝。
+    boot: bool,
+    /// 只读卷 (目前只有启动分区)。
+    read_only: bool,
 }
 /// 卷后端标识。
 const BACKEND_NVME: u8 = 0;
@@ -2037,9 +2065,45 @@ const VOL_EMPTY: Volume = Volume {
     sectors: 0,
     kind: VOL_KIND_UNKNOWN,
     backend: BACKEND_NVME,
+    boot: false,
+    read_only: false,
 };
 static mut VOLUMES: [Volume; VOL_MAX] = [VOL_EMPTY; VOL_MAX];
 static mut VOL_COUNT: usize = 0;
+
+/// 引导器所在分区区间 (512 B 扇区)；`BOOT_PART_SECTORS == 0` = 未识别。
+///
+/// 开机经 `SYS_BOOT_INFO` 从内核取一次：卷表里与这个区间完全吻合的卷就是启动分区,
+/// 一律只读 —— 运行中的系统绝不写自己的启动分区 (真机上就是 ESP)。
+static mut BOOT_PART_LBA: u64 = 0;
+static mut BOOT_PART_SECTORS: u64 = 0;
+/// 「写只读卷被拒」只告警一次 (驱动/文件系统重试会刷屏)。
+static mut WARNED_RO_VOL: u64 = u64::MAX;
+
+/// 开机读一次启动分区区间 (内核从引导器的 BootInfo 拿)。
+fn boot_part_load() {
+    let part = morion::syscall::sys_boot_partition();
+    unsafe {
+        match part {
+            Some((lba, sectors)) => {
+                BOOT_PART_LBA = lba;
+                BOOT_PART_SECTORS = sectors;
+                print("block: boot partition lba=");
+                print_u64(lba);
+                print(" sectors=");
+                print_u64(sectors);
+                println(" (read-only)");
+            }
+            None => println("block: boot partition not identified (no read-only volume)"),
+        }
+    }
+}
+
+/// 该卷是否是引导器所在的启动分区。
+fn vol_is_boot(start_lba: u32, sectors: u32) -> bool {
+    let (bl, bs) = unsafe { (BOOT_PART_LBA, BOOT_PART_SECTORS) };
+    bs != 0 && start_lba as u64 == bl && sectors as u64 == bs
+}
 
 /// 非 NVMe 后端卷 (AHCI / USB) 的备份副本 (上限 `ATTACH_MAX`)。
 ///
@@ -2067,6 +2131,7 @@ fn vol_push(nsid: u32, start_lba: u32, sectors: u32, kind: u32, backend: u8) {
     if n >= VOL_MAX {
         return;
     }
+    let boot = vol_is_boot(start_lba, sectors);
     unsafe {
         VOLUMES[n] = Volume {
             nsid,
@@ -2074,6 +2139,8 @@ fn vol_push(nsid: u32, start_lba: u32, sectors: u32, kind: u32, backend: u8) {
             sectors,
             kind,
             backend,
+            boot,
+            read_only: boot,
         };
         VOL_COUNT = n + 1;
         // 非 NVMe 后端卷另存一份, 供分区表重扫后重新挂回 (见 `ATTACH_VOLS`)。
@@ -2168,7 +2235,7 @@ fn vol_reply_list(req: &BlockReq) {
             start_lba: v.start_lba,
             sectors: v.sectors,
             kind: v.kind,
-            _pad: 0,
+            _pad: vol_flags(&v),
         };
         unsafe {
             core::ptr::write_unaligned(dst.add(i * dsize) as *mut VolumeDesc, d);
@@ -2217,6 +2284,44 @@ fn vol_backend_name(backend: u8) -> &'static str {
     }
 }
 
+/// 记录一次「写只读卷被拒」——同一个卷号只打印一次, 避免文件系统重试刷屏。
+fn vol_warn_read_only(dev: usize) {
+    unsafe {
+        if WARNED_RO_VOL != dev as u64 {
+            WARNED_RO_VOL = dev as u64;
+            print("block: write to read-only volume ");
+            print_u64(dev as u64);
+            println(" refused (boot partition)");
+        }
+    }
+}
+
+/// 该 nsid 上是否有启动分区 (分区表写入的门禁)。
+fn vol_nsid_has_boot(nsid: u32) -> bool {
+    let n = unsafe { VOL_COUNT };
+    let mut i = 0usize;
+    while i < n {
+        let v = unsafe { VOLUMES[i] };
+        if v.nsid == nsid && v.boot {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 卷标志位 (经 [`VolumeDesc::_pad`](crate::common::VolumeDesc) 交给调用方)。
+fn vol_flags(v: &Volume) -> u32 {
+    let mut f = 0u32;
+    if v.boot {
+        f |= VOL_FLAG_BOOT;
+    }
+    if v.read_only {
+        f |= VOL_FLAG_READ_ONLY;
+    }
+    f
+}
+
 /// 打印卷表 (每卷一行 `vol: <卷号> nsid=<n> lba=<n> sectors=<n> kind=<名> backend=<名>`)。
 ///
 /// 启动诊断, 也是 `mkfs.mfs <卷号>` 唯一的信息来源: 卷号由卷层在启动时按扫描顺序
@@ -2240,7 +2345,14 @@ fn vol_print_table() {
         print(" kind=");
         print(vol_kind_name(v.kind));
         print(" backend=");
-        println(vol_backend_name(v.backend));
+        print(vol_backend_name(v.backend));
+        if v.boot {
+            print(" [boot]");
+        }
+        if v.read_only {
+            print(" [ro]");
+        }
+        println("");
         i += 1;
     }
 }
@@ -3676,6 +3788,8 @@ fn nvme_part_create(
 /// 接收 `BlockReq` (op/lba/count/buf), 读扇区写入调用方共享的缓冲页,
 /// 回复状态 tag (1=成功, 0=失败)。数据经共享页零拷贝回传, IPC 仅传控制信息。
 pub fn run() {
+    // 两条主循环 (NVMe / IDE 回退) 都要用到启动分区区间 —— 先问内核一次。
+    boot_part_load();
     let magic =
         unsafe { core::ptr::read_volatile(libdevice::grant::DEVICE_CFG_VADDR as *const u64) };
     if magic == libdevice::grant::DEVICE_GRANT_MAGIC {
@@ -3733,6 +3847,11 @@ fn ide_block_main() {
                     }
                 };
                 let is_read = opcode == BLOCK_OP_READ;
+                if !is_read && vol.read_only {
+                    vol_warn_read_only(dev);
+                    sys_reply(0);
+                    continue;
+                }
                 let base = vol.start_lba as u64 + req.lba;
                 // 外接盘 (AHCI / USB) 的读写在**别的域**里, 这条回退路径同样要转发,
                 // 否则卷表里登记了卷、读却打到 IDE 口上。

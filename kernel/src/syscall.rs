@@ -260,6 +260,11 @@ pub const SYS_CALL_CANCELABLE: u64 = 76;
 pub const SYS_MARK_ABSENT: u64 = 77;
 /// 查询某域是否自报过「硬件不存在」：`rdi = 域 id` → 1/0。无能力要求。
 pub const SYS_DOMAIN_ABSENT: u64 = 78;
+/// 读取**启动分区**区间（引导分区只读策略）: `rdi = 用户缓冲`（4 × u64），成功返回 1。
+///
+/// 写回 `[part_lba, part_sectors, valid, 0]`；`valid == 0` 表示引导器没给出分区信息
+/// （光盘/软盘等），块服务不做只读标记。实现在 [`crate::bootinfo::handle`]。
+pub const SYS_BOOT_INFO: u64 = 79;
 
 /// 帧缓冲几何 (`SYS_FB_INFO` 写回用户的布局, 与用户态 `morion::syscall::FbInfo` 严格对应)。
 #[repr(C)]
@@ -1225,6 +1230,8 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 0
             }
         }
+        // 引导分区只读策略: 块服务开机问一次, 用于给卷打 BOOT/RO 标记。
+        SYS_BOOT_INFO => crate::bootinfo::handle(a1),
         SYS_DEVICE_INFO => crate::device::syscall_info(a1, a2, a3),
         SYS_DEVICE_GRANT => crate::device::syscall_grant(a1, a2, a3),
         SYS_DEVICE_ENUM => crate::device::syscall_enum(a1, a2, a3),
