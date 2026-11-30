@@ -10,6 +10,14 @@
 
 ### 修复
 
+- **`report` 不再把日志写进 Windows 的 EFI 分区**（`user/srv/src/shell.rs`）：
+  真机的根 `/` 实际是 `nvme0n1p1`（Windows SYSTEM/EFI，450 MiB FAT32），旧版
+  `report` 直接写 `/diag.log` 会污染引导分区。现在 `report` 只从卷表里挑
+  **`nsid == 0`（USB/AHCI 后端，非 NVMe）** 的卷：优先 64 MiB FAT32 引导分区，
+  其次 exFAT PERSIST，按默认路径挂到 `/usb<id>` 后写 `/usb<id>/diag.log`；
+  找不到合适的卷就**拒绝写入**并提示用 `dmesg -a <path>`。
+- **ROG 无线接收器**（`0xb05/0x1ace`，4 接口非 boot HID）暂不处理——按用户要求
+  留到鼠标驱动阶段。
 - **日志视口卡死 → “命令没输出、输入行消失”**（`kernel/src/video/mod.rs`）：
   - `handle_scancode` 的 E0 扩展前缀原先只在“非扩展”分支清除。一旦控制器/轮询与 IRQ
     抢字节丢掉配对的第二字节，`SCANCODE_EXT` 会永久卡住：之后所有按键都被当成扩展键、

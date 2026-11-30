@@ -49,7 +49,7 @@ shell: type 'help' for commands
 | `pkg` | `pkg build\|install\|remove\|list\|info\|generations\|rollback\|switch\|activate\|gc\|selftest` | Nix 式包管理：`.mpk` 构建/安装、代际切换/回滚、引用 GC；`activate` 把当前代际的 `bin/*` 链接到 `/mfs/apps` |
 | `dmesg` | `dmesg [-d ms] [-a] [-g pat] [-t [n]] [path]` | 打印 / 导出控制台日志（Phase 0 / P0.1）：默认逐行慢打（便于 `Ctrl+C` 中止），`-d ms` 调行间延迟、`-a` 全速、`-g pat` 只打含该子串的行并报匹配行数、`-t [n]` 只打最后 n 行（默认 30，上限 80，最快）；带 `path` 则把日志写入文件（如 `dmesg /boot.log`）。日志在内核 64 KiB 环形缓冲里，满了挤掉最老 —— 真机（无串口）靠它把日志带出机器 |
 | `diag` | `diag` | 一次性诊断：打印版本、卷表/挂载、网络、`df`、设备管理器、PCI，并按 `xhci/kbd/hub/usb/nvme/block/mount/net` 分段过滤**开机以来**的日志。所有分段共用同一个日志快照，后一段不会把前一段自己的输出读进来。真机测试优先跑这一条 |
-| `report` | `report` | 先执行 `diag`，再把**整段内核日志（含 diag 自己的输出）**导出到 FAT32 根目录的 `/diag.log`。把启动 U 盘插回电脑、挂载 ESP 即可直接读文件，比拍照快得多 |
+| `report` | `report` | 先执行 `diag`，再把**整段内核日志（含 diag 自己的输出）**导出到 **MorionOS 自己 U 盘上的卷**（`/usb<id>/diag.log`，优先 64 MiB FAT32 引导分区，其次 exFAT PERSIST）。**绝不会写到 `/`** —— 真机当前 `/` 是 Windows 的 EFI 分区，不能污染引导分区。把启动 U 盘插回电脑、挂载对应分区即可直接读 |
 | `kbdtest` | `kbdtest [秒数]` | 轮询内核按键队列并回显原始字节（`key=0x.. dec=.. 'c'`）。PS/2 与外接 USB HID 键盘最终都进同一条队列：能打印字节即证明「驱动 → 内核键队列」通；默认 10 秒，`Ctrl+C` 提前结束 |
 | `cd` | `cd [path]` | 切换工作目录，默认 `/` |
 | `mkdir` | `mkdir <path>` | 创建目录 |

@@ -613,7 +613,7 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
             println(
                 "  diag           one-shot diagnostic: version/volumes/net/df/dev/pci + filtered boot log",
             );
-            println("  report         run diag, then export the full log to /diag.log (readable from the FAT32 ESP)");
+            println("  report         run diag, then export the full log to the MorionOS USB partition (/usb<id>/diag.log, never the Windows EFI partition)");
             println(
                 "  kbdtest [secs]  echo raw bytes from the kernel key queue (checks the keyboard)",
             );
@@ -710,7 +710,12 @@ fn shell_exec(st: &mut ShellState, line: &[u8]) {
         // 真机上把 U 盘插回电脑、挂载 ESP 就能直接读 /diag.log，比拍照快得多。
         "report" => {
             shell_diag();
-            shell_dmesg(st, "/diag.log");
+            match report_target() {
+                Some(p) => shell_dmesg(st, p),
+                None => println(
+                    "report: no MorionOS USB volume found; refusing to write to / (that is the Windows EFI partition). Use `dmesg -a <path>`.",
+                ),
+            }
         }
         "kbdtest" => shell_kbdtest(arg),
         "cd" => shell_cd(st, if arg.is_empty() { "/" } else { arg }),
@@ -1623,6 +1628,72 @@ fn dmesg_tail(end: u64, n: usize) -> u64 {
         println("");
     }
     printed
+}
+
+/// `report` 的落盘卷：**只选 MorionOS 自己 U 盘上的卷**（`nsid == 0` 即非 NVMe），
+/// 优先 64 MiB 的 FAT32 引导分区（主机可直接读），其次 exFAT 的 PERSIST。
+///
+/// 绝不再回退到 `/` —— 当前真机的 `/` 是 Windows 的 EFI 分区（`nvme0n1p1`），
+/// 不能往引导分区里写日志。
+fn report_target() -> Option<&'static str> {
+    let n = block_list_volumes(morion::vfs::SHELL_RESULT_BUF as *mut u8, VOL_MAX as u32);
+    if n == 0 || n == u64::MAX {
+        return None;
+    }
+    let mut best_fat: Option<VolumeDesc> = None;
+    let mut best_exfat: Option<VolumeDesc> = None;
+    let mut i = 0usize;
+    while i < n as usize {
+        let d = vol_desc(morion::vfs::SHELL_RESULT_BUF as *const u8, i);
+        // nsid == 0 是 USB/AHCI 后端（NVMe 命名空间的 nsid >= 1）。
+        if d.nsid == 0 {
+            if d.kind == VOL_KIND_FAT && best_fat.is_none_or(|b| d.sectors < b.sectors) {
+                best_fat = Some(d);
+            }
+            if d.kind == VOL_KIND_EXFAT && best_exfat.is_none() {
+                best_exfat = Some(d);
+            }
+        }
+        i += 1;
+    }
+    let d = best_fat.or(best_exfat)?;
+    let dom = vol_kind_domain(d.kind)?;
+    // 卷可能还没挂载；按默认路径 /usb<id> 挂上（已挂载会失败，忽略即可）。
+    let _ = morion::vfs::mount_vol_at(dom, d.id as u64, "");
+    report_path_for(d.id)
+}
+
+/// 生成 `/usb<id>/diag.log`（静态缓冲；调用方须在下一次调用前消费）。
+fn report_path_for(id: u32) -> Option<&'static str> {
+    static mut P: [u8; 32] = [0u8; 32];
+    let p = unsafe { &mut *core::ptr::addr_of_mut!(P) };
+    let mut n = 0usize;
+    for b in b"/usb" {
+        p[n] = *b;
+        n += 1;
+    }
+    let mut digits = [0u8; 10];
+    let mut k = 0usize;
+    let mut v = id;
+    if v == 0 {
+        digits[0] = b'0';
+        k = 1;
+    }
+    while v > 0 {
+        digits[k] = b'0' + (v % 10) as u8;
+        v /= 10;
+        k += 1;
+    }
+    while k > 0 {
+        k -= 1;
+        p[n] = digits[k];
+        n += 1;
+    }
+    for b in b"/diag.log" {
+        p[n] = *b;
+        n += 1;
+    }
+    Some(unsafe { core::str::from_utf8_unchecked(&p[..n]) })
 }
 
 /// `diag` — 一次跑完常用诊断，省掉真机上来回敲十条命令的时间。
