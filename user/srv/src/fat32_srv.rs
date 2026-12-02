@@ -1594,6 +1594,27 @@ fn fat_load_bpb(vol: u64, bpb_buf: *mut u8, out: &mut Fat32Bpb) -> bool {
     true
 }
 
+/// 默认 FAT 卷是否是**只读的启动分区**（FS-1 写自测必须跳过）。
+///
+/// `list_buf` 必须是已与 block_srv 同址共享的页（复用 `bpb_buf` 即可；调用点已不再
+/// 需要页里的 BPB 内容，解析结果在 `Fat32Bpb` 里）。
+fn fat_vol_is_read_only(list_buf: *mut u8) -> bool {
+    let n = block_list_volumes(list_buf, 16);
+    if n == 0 || n == u64::MAX {
+        return false;
+    }
+    let me = unsafe { FAT_VOL };
+    let mut i = 0usize;
+    while i < n as usize {
+        let d = vol_desc(list_buf as *const u8, i);
+        if d.id as u64 == me {
+            return d.read_only();
+        }
+        i += 1;
+    }
+    false
+}
+
 /// 域 6 — FAT32 文件服务 (fat32_srv): 经 IPC 请求 block_srv 读扇区,
 /// 解析 BPB / FAT / 目录 / 路径, 提供 open/read/readdir/close。
 pub fn run() {
@@ -1723,7 +1744,14 @@ pub fn run() {
     //
     // SAFE 构建跑在真机上, 这个卷就是**启动 U 盘** —— 拿用户的启动盘做写入自测不安全
     // (自测中途掉电会留下半截目录项), 与 app 的 "SAFE mode: no disk writes" 保持一致。
-    if !SAFE_MODE {
+    //
+    // 启动分区只读时同样跳过: 写请求会被 block_srv 拒绝, 自测必然失败并让 init 反复
+    // 重启本服务 (USB-only 启动时日志里就是 8 次 `FS1 self-test ... FAILED`)。
+    let fs1_ro = !SAFE_MODE && fat_vol_is_read_only(bpb_buf as *mut u8);
+    if fs1_ro {
+        println("fat32: FS1 self-test skipped (boot partition is read-only)");
+    }
+    if !SAFE_MODE && !fs1_ro {
         let sn = match short_name_from_query(b"FS1TEST") {
             Some(s) => s,
             None => {
