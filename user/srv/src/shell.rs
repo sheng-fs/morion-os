@@ -1555,7 +1555,7 @@ fn shell_dmesg(st: &ShellState, arg: &str) {
     }
 
     // 行模式: 逐行输出, 支持 -g 过滤、-d 节流与 Ctrl+C 中止。
-    let (got, matched, _) = dmesg_emit(end, pattern, fast, delay_ms);
+    let (got, matched, _) = dmesg_emit(0, end, pattern, fast, delay_ms);
     if pattern.is_some() {
         print("dmesg: ");
         print_u64(matched);
@@ -1571,12 +1571,18 @@ fn shell_dmesg(st: &ShellState, arg: &str) {
 ///
 /// 返回 `(读取字节数, 匹配行数, 是否被 Ctrl+C 中止)`。`end` 由调用方一次性快照，
 /// 于是 `diag` 连续打印多个过滤段时，后一段不会把前一段自己的输出也读进来。
-fn dmesg_emit(end: u64, pattern: Option<&str>, fast: bool, delay_ms: u64) -> (u64, u64, bool) {
+fn dmesg_emit(
+    from: u64,
+    end: u64,
+    pattern: Option<&str>,
+    fast: bool,
+    delay_ms: u64,
+) -> (u64, u64, bool) {
     static mut BUF: [u8; 4096] = [0u8; 4096];
     static mut LINE: [u8; 512] = [0u8; 512];
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
     let line = unsafe { &mut *core::ptr::addr_of_mut!(LINE) };
-    let mut off = 0u64;
+    let mut off = from;
     let mut got = 0u64;
     let mut matched = 0u64;
     let mut ll = 0usize;
@@ -1663,22 +1669,10 @@ fn dmesg_tail(end: u64, n: usize) -> u64 {
     } else {
         ring[(head + MAX_TAIL - n) % MAX_TAIL]
     };
-    let mut off = start;
-    let mut last = b'\n';
-    let mut printed = 0u64;
-    loop {
-        let got = log_read_upto(&mut off, end, buf);
-        if got == 0 {
-            break;
-        }
-        print_bytes(&buf[..got]);
-        last = buf[got - 1];
-        printed += got as u64;
-    }
-    if printed > 0 && last != b'\n' {
-        println("");
-    }
-    printed
+    // 逐行打印（与普通 `dmesg` 同一条通路）：把整段尾部塞进一次
+    // `print(&str)` 会走 256 字节行缓冲，真机上曾出现整块正文被吞、只剩
+    // `tail N lines` 汇总的现象；逐行 `println` 每行一次 SYS_PUTS 最稳。
+    dmesg_emit(start, end, None, true, 0).0
 }
 
 /// `report` 的落盘卷：**只选 MorionOS 自己 U 盘上的卷**（`nsid == 0` 即非 NVMe），
@@ -1783,7 +1777,7 @@ fn shell_diag() {
             print("diag: ---- ");
             print(title);
             println(" ----");
-            dmesg_emit(end, Some(pat), true, 0);
+            dmesg_emit(0, end, Some(pat), true, 0);
         }
     }
     println("diag: done; `kbdtest` checks the keyboard, `dmesg -t 50` shows the latest 50 lines");

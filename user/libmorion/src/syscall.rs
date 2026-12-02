@@ -909,16 +909,29 @@ fn sink(s: &str) {
     sys_puts(s);
 }
 
-/// 把字符串追加到行缓冲 (缓冲满时先提交当前行, 再继续写入)。
+/// 把字符串追加到行缓冲 (缓冲满时先提交**完整 UTF-8 前缀**, 再继续写入)。
+///
+/// 不能按 256 字节硬切: 切在汉字中间时这一块是非法 UTF-8, 内核 `SYS_PUTS` 会
+/// 整段拒绝 —— 真机上表现为 `dmesg -t` 只剩 `tail N lines` 汇总、日志正文整块
+/// 消失。回退到 `valid_up_to()` 的边界再提交, 余下字节留在缓冲里。
 fn print_push(s: &str) {
     for &b in s.as_bytes() {
         let buf = PRINT_BUF.borrow_mut();
         let len = PRINT_LEN.borrow_mut();
         if *len >= buf.len() {
-            // 缓冲已满: 先提交当前行, 避免后续字节被静默丢弃。
-            let line = unsafe { core::str::from_utf8_unchecked(&buf[..*len]) };
-            sink(line);
-            *len = 0;
+            let mut cut = *len;
+            if let Err(e) = core::str::from_utf8(&buf[..*len]) {
+                cut = e.valid_up_to();
+            }
+            if cut > 0 {
+                let line = unsafe { core::str::from_utf8_unchecked(&buf[..cut]) };
+                sink(line);
+                buf.copy_within(cut..*len, 0);
+                *len -= cut;
+            } else {
+                // 不可能: UTF-8 单字符最多 4 字节, 远小于缓冲容量。
+                *len = 0;
+            }
         }
         buf[*len] = b;
         *len += 1;
