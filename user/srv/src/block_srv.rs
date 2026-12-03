@@ -2422,23 +2422,51 @@ fn vol_scan_attached(
     backend: u8,
 ) -> usize {
     // 驱动刚收到 ATTACH 就要进服务循环, 首笔读可能赶在它开始收消息之前 → 小幅重试。
+    //
+    // 注意不能只看 `read()` 的返回值: 设备刚上电时读可能"成功"但拿到全 0 (尤其是
+    // USB 盘), 以前的逻辑会把 0 当成"无分区表", 于是把整盘推成 `unknown` 卷, 真正
+    // 的 ESP/PERSIST 再也挂不上, 启动分区也不会被标只读。这里按 MBR 签名重试。
     let mut tries = 0u32;
-    while !read(true, 0, 1, VOL_SCRATCH_VADDR) {
-        if tries >= 50 {
-            // 读不到盘: 退回「整盘一个未知卷」的旧行为, 不臆造分区。
-            vol_push(0, 0, total_sectors, VOL_KIND_UNKNOWN, backend);
-            return 1;
+    let mut have_mbr = false;
+    while tries <= 50 {
+        if read(true, 0, 1, VOL_SCRATCH_VADDR) {
+            let sig = unsafe { *scratch.add(510) } == 0x55 && unsafe { *scratch.add(511) } == 0xAA;
+            if sig {
+                have_mbr = true;
+                break;
+            }
+        }
+        if tries == 50 {
+            break;
         }
         sys_sleep(10);
         tries += 1;
     }
+    if !have_mbr {
+        // 读不到盘: 退回「整盘一个未知卷」的旧行为, 不臆造分区。
+        vol_push(0, 0, total_sectors, VOL_KIND_UNKNOWN, backend);
+        return 1;
+    }
     let mut pushed = 0usize;
-    let boot_sig = unsafe { *scratch.add(510) } == 0x55 && unsafe { *scratch.add(511) } == 0xAA;
     let entries = unsafe { scratch.add(446) };
-    let protective = boot_sig && unsafe { *entries.add(4) } == PART_MBR_TYPE_PROTECTIVE;
+    let protective = unsafe { *entries.add(4) } == PART_MBR_TYPE_PROTECTIVE;
     if protective {
-        pushed = vol_scan_attached_gpt(read, scratch, backend);
-    } else if boot_sig {
+        // GPT 主头 / 项数组也可能比 MBR 晚就绪: 重试几次, 别退化成整盘 unknown。
+        let mut g = 0usize;
+        let mut k = 0u32;
+        while k < 8 {
+            g = vol_scan_attached_gpt(read, scratch, backend);
+            if g > 0 {
+                break;
+            }
+            sys_sleep(20);
+            k += 1;
+        }
+        pushed = g;
+        if pushed == 0 {
+            println("block: usb GPT scan failed; using whole disk as unknown");
+        }
+    } else {
         // 普通 MBR: 先把 4 项摘出来 —— 类型探测会覆写暂存页 (分区表就在里面)。
         let mut parts = [(0u32, 0u32); 4];
         let mut npart = 0usize;
@@ -2482,6 +2510,10 @@ fn vol_scan_attached_gpt(
 ) -> usize {
     // LBA 1 = GPT 主头: 项数组 LBA @0x48, 项数 @0x50, 项大小 @0x54。
     if !read(true, 1, 1, VOL_SCRATCH_VADDR) {
+        return 0;
+    }
+    // GPT 头签名 "EFI PART": 设备刚就绪时可能"读成功"但全 0, 不校验会把垃圾当表头。
+    if unsafe { core::slice::from_raw_parts(scratch, 8) } != b"EFI PART" {
         return 0;
     }
     let entries_lba = read_u64(unsafe { scratch.add(0x48) });

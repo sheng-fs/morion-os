@@ -2194,6 +2194,7 @@ fn hid_char(code: u8, shift: bool) -> Option<u8> {
         0x04..=0x1D => b'a' + (code - 0x04),
         0x1E..=0x27 => b'1' + (code - 0x1E),
         0x28 => return Some(b'\n'),
+        0x29 => return Some(0x1B), // Esc
         0x2A => return Some(0x08),
         0x2C => b' ',
         0x2D => return Some(if shift { b'_' } else { b'-' }),
@@ -2207,6 +2208,17 @@ fn hid_char(code: u8, shift: bool) -> Option<u8> {
         0x35 => return Some(if shift { b'<' } else { b',' }),
         0x36 => return Some(if shift { b'>' } else { b'.' }),
         0x37 => return Some(if shift { b'?' } else { b'/' }),
+        // 小键盘：数字锁定开时是数字/运算符；不读 LED 状态，统一按数字映射。
+        0x54 => b'/',
+        0x55 => b'*',
+        0x56 => b'-',
+        0x57 => b'+',
+        0x58 => return Some(b'\n'), // 小键盘 Enter
+        0x59..=0x61 => b'1' + (code - 0x59),
+        0x62 => b'0',
+        0x63 => b'.',
+        // ISO 键盘多出来的那个键（US 布局的 `\ |` 位置）。
+        0x64 => return Some(if shift { b'|' } else { b'\\' }),
         _ => return None,
     };
     if shift {
