@@ -1740,7 +1740,13 @@ impl KeyboardDev {
                         sys_key_push(0x09); // Tab
                     }
                     _ => {
-                        if let Some(c) = hid_char(code, shift) {
+                        let c = if self.nkeys == 5 {
+                            langtu_char(code, shift)
+                        } else {
+                            None
+                        }
+                        .or_else(|| hid_char(code, shift));
+                        if let Some(c) = c {
                             sys_key_push(c);
                         }
                     }
@@ -2202,6 +2208,57 @@ fn kbd_nkeys(vid: u16, pid: u16) -> usize {
     } else {
         6
     }
+}
+
+/// 朗途 T87/T78 的按键矩阵在 `; ' , . /` 这一簇整体偏了一列（固件报 usage+1），
+/// `0` 则被报成 `;`+Shift。这里按实测结果把它还原；其余键仍走 [`hid_char`]。
+fn langtu_char(code: u8, shift: bool) -> Option<u8> {
+    Some(match code {
+        0x32 => b'0', // 0 键（固件报成 ; / :）
+        0x33 => {
+            if shift {
+                b':'
+            } else {
+                b';'
+            }
+        }
+        0x34 => {
+            if shift {
+                b'"'
+            } else {
+                b'\''
+            }
+        }
+        0x35 => {
+            if shift {
+                b'~'
+            } else {
+                b'`'
+            }
+        }
+        0x36 => {
+            if shift {
+                b'<'
+            } else {
+                b','
+            }
+        }
+        0x37 => {
+            if shift {
+                b'>'
+            } else {
+                b'.'
+            }
+        }
+        0x38 => {
+            if shift {
+                b'?'
+            } else {
+                b'/'
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// HID usage ID（boot keyboard）→ ASCII；不可打印键返回 `None`。
