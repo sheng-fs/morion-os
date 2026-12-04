@@ -1572,8 +1572,10 @@ struct KeyboardDev {
     slot: Slot,
     dead: bool,
     dci: u32,
-    /// 上一次的 6 个按键码（boot report 的 byte2..7），用于只上报"新按下"。
+    /// 上一次的按键码（report 的 byte2..2+nkeys），用于只上报"新按下"。
     prev: [u8; 6],
+    /// 这份 report 里真正的按键槽数量（boot 键盘 6；朗途 T87 这类 5 槽 + 厂商字节）。
+    nkeys: usize,
     /// 是否已压入一笔等待数据的 Interrupt IN 传输。
     armed: bool,
 }
@@ -1688,7 +1690,7 @@ impl KeyboardDev {
         let shift = rep[0] & 0x22 != 0; // bit1 左 shift / bit5 右 shift
         let ctrl = rep[0] & 0x11 != 0; // bit0 左 ctrl / bit4 右 ctrl
         let mut i = 0usize;
-        while i < 6 {
+        while i < self.nkeys {
             let code = rep[2 + i];
             if code != 0 && !self.prev.contains(&code) {
                 // 方向键 / 翻页键: 翻内核终端的日志 (真机 SAFE 变体没有串口;
@@ -1746,7 +1748,7 @@ impl KeyboardDev {
             }
             i += 1;
         }
-        self.prev.copy_from_slice(&rep[2..8]);
+        self.prev[..self.nkeys].copy_from_slice(&rep[2..2 + self.nkeys]);
     }
 }
 
@@ -2186,6 +2188,20 @@ fn config_net(
     println("");
     probe_line(idx, d.vid, d.pid, "net");
     Some((mac, mode, notify_dci))
+}
+
+/// 这台键盘的 report 里真正的按键槽数量。
+///
+/// 朗途 T87/T78（SONiX `0c45:8006`）的 report protocol 是「8 位修饰 + 1 字节保留 +
+/// **5 个按键槽** + 1 字节厂商数据」，共 8 字节；最后那个厂商字节不是按键。更关键的是
+/// 它的 **boot 协议按键转换有 bug**（0 / . / , 会被报成别的 usage），Windows 用 report
+/// 协议所以正常。对这种设备不切 boot 协议，直接按 report 协议的 5 槽解析。
+fn kbd_nkeys(vid: u16, pid: u16) -> usize {
+    if vid == 0x0C45 && pid == 0x8006 {
+        5
+    } else {
+        6
+    }
 }
 
 /// HID usage ID（boot keyboard）→ ASCII；不可打印键返回 `None`。
@@ -3436,6 +3452,7 @@ fn scan_hub(
                             dead: false,
                             dci: hid_dci,
                             prev: [0u8; 6],
+                            nkeys: kbd_nkeys(dd.vid, dd.pid),
                             armed: false,
                         });
                     }
@@ -3654,6 +3671,7 @@ fn probe_started(hc: &mut Xhci, idx: u32, census: &mut Census) -> Probed {
                         dead: false,
                         dci: hid_dci,
                         prev: [0u8; 6],
+                        nkeys: kbd_nkeys(d.vid, d.pid),
                         armed: false,
                     });
                 } else if let Some((mac, mode, notify_dci)) = net_cfg {
@@ -3940,6 +3958,7 @@ impl Xhci {
                         dead: false,
                         dci,
                         prev: [0u8; 6],
+                        nkeys: kbd_nkeys(d.vid, d.pid),
                         armed: false,
                     };
                     k.arm(self);
@@ -4415,6 +4434,7 @@ impl Xhci {
                         dead: false,
                         dci,
                         prev: [0u8; 6],
+                        nkeys: kbd_nkeys(d.vid, d.pid),
                         armed: false,
                     };
                     k.arm(self);
@@ -4662,7 +4682,13 @@ fn config_keyboard(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opt
     }
     // SET_PROTOCOL(boot)；wIndex 必须是 HID 接口号（复合设备里键盘未必在接口 0）。
     // 个别键盘不认，仍按 boot report 尝试。
-    if !hc.control(s, 0x21, 0x0B, 0, d.iface.hid_iface as u16, 0, false, 0) {
+    //
+    // 朗途 T87/T78（0c45:8006）的 boot 协议键值转换有 bug（0 / . / , 会错位），
+    // 所以对它**不切 boot**，保持 report 协议，按描述符的 5 个按键槽解析。
+    let quirk_5key = kbd_nkeys(d.vid, d.pid) == 5;
+    if quirk_5key {
+        println("xhci: kbd quirk: keep report protocol (5 key slots)");
+    } else if !hc.control(s, 0x21, 0x0B, 0, d.iface.hid_iface as u16, 0, false, 0) {
         print("xhci: kbd SET_PROTOCOL FAILED on iface=");
         print_u64(d.iface.hid_iface as u64);
         println(" (still trying boot report)");
