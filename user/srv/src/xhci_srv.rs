@@ -1740,13 +1740,7 @@ impl KeyboardDev {
                         sys_key_push(0x09); // Tab
                     }
                     _ => {
-                        let c = if self.nkeys == 5 {
-                            langtu_char(code, shift)
-                        } else {
-                            None
-                        }
-                        .or_else(|| hid_char(code, shift));
-                        if let Some(c) = c {
+                        if let Some(c) = hid_char(code, shift) {
                             sys_key_push(c);
                         }
                     }
@@ -2210,57 +2204,6 @@ fn kbd_nkeys(vid: u16, pid: u16) -> usize {
     }
 }
 
-/// 朗途 T87/T78 的按键矩阵在 `; ' , . /` 这一簇整体偏了一列（固件报 usage+1），
-/// `0` 则被报成 `;`+Shift。这里按实测结果把它还原；其余键仍走 [`hid_char`]。
-fn langtu_char(code: u8, shift: bool) -> Option<u8> {
-    Some(match code {
-        0x32 => b'0', // 0 键（固件报成 ; / :）
-        0x33 => {
-            if shift {
-                b':'
-            } else {
-                b';'
-            }
-        }
-        0x34 => {
-            if shift {
-                b'"'
-            } else {
-                b'\''
-            }
-        }
-        0x35 => {
-            if shift {
-                b'~'
-            } else {
-                b'`'
-            }
-        }
-        0x36 => {
-            if shift {
-                b'<'
-            } else {
-                b','
-            }
-        }
-        0x37 => {
-            if shift {
-                b'>'
-            } else {
-                b'.'
-            }
-        }
-        0x38 => {
-            if shift {
-                b'?'
-            } else {
-                b'/'
-            }
-        }
-        _ => return None,
-    })
-}
-
 /// HID usage ID（boot keyboard）→ ASCII；不可打印键返回 `None`。
 fn hid_char(code: u8, shift: bool) -> Option<u8> {
     let c = match code {
@@ -2275,12 +2218,15 @@ fn hid_char(code: u8, shift: bool) -> Option<u8> {
         0x2F => return Some(if shift { b'{' } else { b'[' }),
         0x30 => return Some(if shift { b'}' } else { b']' }),
         0x31 => return Some(if shift { b'|' } else { b'\\' }),
-        0x32 => return Some(if shift { b':' } else { b';' }),
-        0x33 => return Some(if shift { b'"' } else { b'\'' }),
-        0x34 => return Some(if shift { b'~' } else { b'`' }),
-        0x35 => return Some(if shift { b'<' } else { b',' }),
-        0x36 => return Some(if shift { b'>' } else { b'.' }),
-        0x37 => return Some(if shift { b'?' } else { b'/' }),
+        // 注意 HID usage 表：0x33 = ';' / ':'，0x34 = '\'' / '"'，0x35 = '`' / '~'，
+        // 0x36 = ',' / '<'，0x37 = '.' / '>'，0x38 = '/' / '?'。0x32 是 Non-US # / ~。
+        0x32 => return Some(if shift { b'~' } else { b'#' }),
+        0x33 => return Some(if shift { b':' } else { b';' }),
+        0x34 => return Some(if shift { b'"' } else { b'\'' }),
+        0x35 => return Some(if shift { b'~' } else { b'`' }),
+        0x36 => return Some(if shift { b'<' } else { b',' }),
+        0x37 => return Some(if shift { b'>' } else { b'.' }),
+        0x38 => return Some(if shift { b'?' } else { b'/' }),
         // 小键盘：数字锁定开时是数字/运算符；不读 LED 状态，统一按数字映射。
         0x54 => b'/',
         0x55 => b'*',
@@ -4738,15 +4684,16 @@ fn config_keyboard(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opt
         return None;
     }
     // SET_PROTOCOL(boot)；wIndex 必须是 HID 接口号（复合设备里键盘未必在接口 0）。
-    // 个别键盘不认，仍按 boot report 尝试。
-    //
-    // 朗途 T87/T78（0c45:8006）的 boot 协议键值转换有 bug（0 / . / , 会错位），
-    // 所以对它**不切 boot**，保持 report 协议，按描述符的 5 个按键槽解析。
+    // 朗途 T87/T78（0c45:8006）的 boot 协议键值转换有 bug，但 report 协议是标准的
+    // （宿主 evtest 实测 0=0x27、;=0x33）。因此对它显式切 report 协议，再按描述符的
+    // 5 个按键槽解析；不能再停在 boot 协议。
     let quirk_5key = kbd_nkeys(d.vid, d.pid) == 5;
     if quirk_5key {
-        // 保持设备当前的协议（实测它在默认协议下发的就是偏一列的 usage），
-        // 由 `langtu_char` 按实测结果还原；不再强制切协议，避免键码变成另一套。
-        println("xhci: kbd quirk: keep current protocol (5 key slots + remap)");
+        if hc.control(s, 0x21, 0x0B, 1, d.iface.hid_iface as u16, 0, false, 0) {
+            println("xhci: kbd quirk: report protocol enabled (5 key slots)");
+        } else {
+            println("xhci: kbd quirk: SET_PROTOCOL(report) FAILED (still 5 slots)");
+        }
     } else if !hc.control(s, 0x21, 0x0B, 0, d.iface.hid_iface as u16, 0, false, 0) {
         print("xhci: kbd SET_PROTOCOL FAILED on iface=");
         print_u64(d.iface.hid_iface as u64);
