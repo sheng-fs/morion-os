@@ -4687,7 +4687,13 @@ fn config_keyboard(hc: &mut Xhci, s: &mut Slot, idx: u32, d: &Enumerated) -> Opt
     // 所以对它**不切 boot**，保持 report 协议，按描述符的 5 个按键槽解析。
     let quirk_5key = kbd_nkeys(d.vid, d.pid) == 5;
     if quirk_5key {
-        println("xhci: kbd quirk: keep report protocol (5 key slots)");
+        // 显式切到 report 协议（wValue=1）。这类键盘出厂默认可能停在 boot，
+        // 只“跳过 SET_PROTOCOL”并不能回到 report。
+        if hc.control(s, 0x21, 0x0B, 1, d.iface.hid_iface as u16, 0, false, 0) {
+            println("xhci: kbd quirk: report protocol enabled (5 key slots)");
+        } else {
+            println("xhci: kbd quirk: SET_PROTOCOL(report) FAILED (still 5 slots)");
+        }
     } else if !hc.control(s, 0x21, 0x0B, 0, d.iface.hid_iface as u16, 0, false, 0) {
         print("xhci: kbd SET_PROTOCOL FAILED on iface=");
         print_u64(d.iface.hid_iface as u64);
