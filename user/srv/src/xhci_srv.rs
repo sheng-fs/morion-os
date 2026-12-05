@@ -2208,7 +2208,8 @@ fn kbd_nkeys(vid: u16, pid: u16) -> usize {
 fn hid_char(code: u8, shift: bool) -> Option<u8> {
     let c = match code {
         0x04..=0x1D => b'a' + (code - 0x04),
-        0x1E..=0x27 => b'1' + (code - 0x1E),
+        0x1E..=0x26 => b'1' + (code - 0x1E),
+        0x27 => b'0',
         0x28 => return Some(b'\n'),
         0x29 => return Some(0x1B), // Esc
         0x2A => return Some(0x08),
