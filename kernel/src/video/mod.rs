@@ -105,6 +105,23 @@ static mut SCROLL_OFFSET: usize = 0;
 static mut SCANCODE_EXT: bool = false;
 
 // ---------------------------------------------------------------------------
+// 重绘节流 (真机帧缓冲是未缓存 MMIO, 整屏重绘很贵)
+// ---------------------------------------------------------------------------
+/// 两次整屏重绘之间的最小 tick 间隔 (PIT 500 Hz → 8 tick = 16 ms)。
+///
+/// 一次整屏重绘要把约 120 万像素写进帧缓冲。输出突发时 (`ls` / `dmesg -a` /
+/// 启动自测) 若每行都整屏重绘, 耗时会按行数线性膨胀; 且每行都在关中断状态下
+/// 写屏, 键盘/驱动中断被连续推迟。这里把突发合并: 间隔内的多行只进历史,
+/// 下个窗口一次性整屏刷新 —— 屏幕直接出现最终结果, 总耗时与行数无关。
+const RENDER_INTERVAL_TICKS: u64 = 8;
+/// 上一次实际重绘时的 tick 计数。
+static mut LAST_RENDER_TICK: u64 = 0;
+/// 有输出因为节流没上屏 (下一次重绘必须整屏 `redraw`, 不能只补最后一行)。
+static mut RENDER_PENDING: bool = false;
+/// 下一次 `print` 强制重绘。交互式提示符到来时置位, 保证命令输出不会"欠一屏"。
+static mut FORCE_RENDER: bool = false;
+
+// ---------------------------------------------------------------------------
 // COM1 串口输出 (headless 调试用)
 // ---------------------------------------------------------------------------
 // 内核当前只把日志写到 GOP 帧缓冲, 无显示器时无法观察启动进度。此处在 COM1
@@ -643,6 +660,48 @@ fn render_update(before_count: usize, before_len: usize) {
 // 输出
 // ---------------------------------------------------------------------------
 
+/// 提交输出后的刷新入口: 按 [`RENDER_INTERVAL_TICKS`] 合并突发输出。
+///
+/// 三种情况保持原样、不节流:
+/// - 显示已被用户态接管 (根本不会写屏);
+/// - 正在回看历史 (`SCROLL_OFFSET > 0`, 新输出只进历史, 视口不动);
+/// - tick 计数还没开始走 (引导极早期, 没有时间基准)。
+fn render_maybe(before_count: usize, before_len: usize) {
+    if is_taken_over() {
+        return;
+    }
+    if unsafe { SCROLL_OFFSET } != 0 {
+        render_update(before_count, before_len);
+        return;
+    }
+    let now = crate::scheduler::TICK_COUNT.load(Ordering::Relaxed);
+    let force = unsafe {
+        let f = FORCE_RENDER;
+        FORCE_RENDER = false;
+        f
+    };
+    if now != 0
+        && !force
+        && now.saturating_sub(unsafe { LAST_RENDER_TICK }) < RENDER_INTERVAL_TICKS
+    {
+        unsafe {
+            RENDER_PENDING = true;
+        }
+        return;
+    }
+    let pending = unsafe { RENDER_PENDING };
+    unsafe {
+        LAST_RENDER_TICK = now;
+        RENDER_PENDING = false;
+    }
+    if pending {
+        // 跳过过重绘: 屏幕上不止这一行是旧的, 必须整屏重画。
+        redraw();
+    } else {
+        render_update(before_count, before_len);
+    }
+}
+
 /// 输出互斥锁: 串行化各域的打印, 防止并发下字符交错 (多核防御)。
 static PRINT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -871,6 +930,11 @@ fn print_above_input(s: &str) {
 /// 结束只清标志：编辑期间的日志已经实时显示（见 [`print_above_input`]），无需补显。
 pub fn set_line_edit(active: u64) {
     if active != 0 {
+        // 提示符马上要打印: 强制刷新一次, 把上一条命令被节流掉的尾巴补上屏,
+        // 否则用户会看到"命令跑完了但输出少了一截、提示符也没出来"。
+        unsafe {
+            FORCE_RENDER = true;
+        }
         let dom = crate::scheduler::current_domain();
         LINE_EDIT_OWNER.store(dom, Ordering::Relaxed);
         CONSOLE_USER.store(dom, Ordering::Relaxed);
@@ -952,7 +1016,7 @@ pub fn print(s: &str) {
     let before = unsafe { HISTORY_COUNT };
     let before_len = unsafe { LINE_LEN };
     append_text(s);
-    render_update(before, before_len);
+    render_maybe(before, before_len);
 
     // 先释放锁再开中断, 避免「开中断后被抢占、别的核/任务自旋等锁」造成的死锁。
     drop(guard);

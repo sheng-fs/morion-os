@@ -186,6 +186,12 @@ impl Scheduler {
 /// 全局调度器 (启动后由 `init` 填充)。
 static SCHEDULER: Mutex<Option<Scheduler>> = Mutex::new(None);
 
+/// 时钟 tick 计数 (500 Hz) 的无锁副本, 供**非调度路径**只读使用 (视频重绘节流)。
+///
+/// 直读调度器要拿锁, 而打印路径已经持有 `PRINT_LOCK` 且关中断 —— 这里用原子量
+/// 避免在打印里再引入一把锁。`0` = 调度器尚未启动 (还没有时间基准)。
+pub static TICK_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// 初始化调度器 (须在内核堆就绪后调用)。
 pub fn init() {
     *SCHEDULER.lock() = Some(Scheduler::new());
@@ -291,6 +297,7 @@ pub fn tick() {
         let sched = guard.as_mut().expect("scheduler not initialized");
 
         sched.ticks += 1;
+        TICK_COUNT.store(sched.ticks, core::sync::atomic::Ordering::Relaxed);
         // 唤醒所有到期的睡眠 / 带超时阻塞任务。
         for task in sched.tasks.iter_mut().flatten() {
             if task.state == TaskState::Sleeping && sched.ticks >= task.sleep_until {
